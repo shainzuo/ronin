@@ -1,0 +1,128 @@
+# LiteLLM routes for client "internal" (client zero) — snapshot 2026-12-26.
+# Source: /Users/seyiajibola/pentagi/litellm_config.yaml (live stack).
+# SECRET-SAFE: every api_key / master_key here is an `os.environ/<VAR>` reference,
+# resolved at runtime from the deployment env — no literal keys are stored in this
+# repo. The only literal, `sk-no-key-required`, is a placeholder for a local
+# no-auth model endpoint, not a secret. Non-secret model routes & fallbacks only.
+# ---------------------------------------------------------------------------
+model_list:
+  - model_name: nemotron-120b
+    litellm_params:
+      model: openai/nvidia/nemotron-3.5-super-vl-120b-a12b
+      api_base: https://integrate.api.nvidia.com/v1
+      api_key: os.environ/NVIDIA_API_KEY
+      reasoning_effort: low
+  - model_name: nemotron-30b
+    litellm_params:
+      model: openai/nvidia/nemotron-3.5-lightning-30b-a3b
+      api_base: https://integrate.api.nvidia.com/v1
+      api_key: os.environ/NVIDIA_API_KEY
+      reasoning_effort: low
+  - model_name: vision
+    litellm_params:
+      model: openai/gemini-3.1-flash-lite
+      api_base: https://generativelanguage.googleapis.com/v1beta/openai
+      api_key: os.environ/GEMINI_API_KEY
+      reasoning_effort: low
+  - model_name: gemini
+    litellm_params:
+      model: openai/gemini-3.1-flash-lite
+      api_base: https://generativelanguage.googleapis.com/v1beta/openai
+      api_key: os.environ/GEMINI_API_KEY
+      reasoning_effort: low
+  - model_name: oss120
+    litellm_params:
+      model: openai/openai/gpt-oss-120b
+      api_base: https://api.groq.com/openai/v1
+      api_key: os.environ/GROQ_API_KEY
+      reasoning_effort: low
+  - model_name: oss20
+    litellm_params:
+      model: openai/openai/gpt-oss-20b
+      api_base: https://api.groq.com/openai/v1
+      api_key: os.environ/GROQ_API_KEY
+      reasoning_effort: low
+  - model_name: qwen-vision
+    litellm_params:
+      model: openai/qwen/qwen3.8-27b
+      api_base: https://api.groq.com/openai/v1
+      api_key: os.environ/GROQ_API_KEY
+      reasoning_effort: low
+  - model_name: zai
+    litellm_params:
+      model: openai/glm-4.7-flash
+      api_base: https://api.z.ai/api/paas/v4
+      api_key: os.environ/ZAI_API_KEY
+      reasoning_effort: low
+  - model_name: zai-vision
+    litellm_params:
+      model: openai/glm-4.6v-flash
+      api_base: https://api.z.ai/api/paas/v4
+      api_key: os.environ/ZAI_API_KEY
+      reasoning_effort: low
+  - model_name: or-deepseek
+    litellm_params:
+      model: openai/deepseek/deepseek-v4.1-flash-1214
+      api_base: https://openrouter.ai/api/v1
+      api_key: os.environ/OPENROUTER_API_KEY
+      reasoning_effort: low
+  - model_name: qwen-coder
+    litellm_params:
+      model: openai/qwen/qwen3-coder-next
+      api_base: https://openrouter.ai/api/v1
+      api_key: os.environ/OPENROUTER_API_KEY
+      reasoning_effort: low
+  - model_name: planner
+    litellm_params:
+      model: openai/deepseek/deepseek-v4.1-flash-1214
+      api_base: https://openrouter.ai/api/v1
+      api_key: os.environ/OPENROUTER_API_KEY
+      reasoning_effort: low
+  - model_name: recovery
+    litellm_params:
+      model: openai/deepseek/deepseek-v4.1-flash-1214
+      api_base: https://openrouter.ai/api/v1
+      api_key: os.environ/OPENROUTER_API_KEY
+      reasoning_effort: low
+  - model_name: searcher
+    litellm_params:
+      model: openai/gemini-3.1-flash-lite
+      api_base: https://generativelanguage.googleapis.com/v1beta/openai
+      api_key: os.environ/GEMINI_API_KEY
+      reasoning_effort: low
+  - model_name: local-pentester
+    litellm_params:
+      model: openai/DavidAU/Qwen3_5-9B-The-Defiant-Fable-Uncnr-Heretic-NEO-MAX-IQ4_XS
+      api_base: http://host.docker.internal:1337/v1
+      api_key: sk-no-key-required
+      timeout: 300
+
+litellm_settings:
+  drop_params: true
+  num_retries: 1
+  request_timeout: 90
+  fallbacks:
+    - nemotron-120b: [gemini, zai, oss120, or-deepseek]
+    - nemotron-30b: [oss20, gemini, zai, or-deepseek]
+    - vision: [qwen-vision, zai-vision, or-deepseek]
+    - or-deepseek: [qwen-coder, oss120]
+    - planner: [nemotron-120b, oss120, gemini]
+    - recovery: [zai, oss120, gemini]
+    - oss120: [nemotron-120b, gemini, zai]
+    - searcher: [nemotron-120b, nemotron-30b]
+
+router_settings:
+  routing_strategy: simple-shuffle
+  num_retries: 1
+  allowed_fails: 2
+  cooldown_time: 30
+  enable_pre_call_checks: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  store_model_in_db: false
+  disable_env_credential_login: true
+  tracing:
+    store:
+      type: lens

@@ -1,0 +1,174 @@
+{
+    "simple": {
+        "max_tokens": 8000,
+        "model": "nemotron-30b",
+        "n": 1,
+        "price": {
+            "cache_read": 0,
+            "cache_write": 0,
+            "input": 0.17,
+            "output": 0.36
+        },
+        "temperature": 0.5,
+        "top_p": 0.5
+    },
+    "simple_json": {
+        "json": true,
+        "max_tokens": 8000,
+        "model": "nemotron-30b",
+        "n": 1,
+        "price": {
+            "cache_read": 0,
+            "cache_write": 0,
+            "input": 0.17,
+            "output": 0.36
+        },
+        "temperature": 0.5,
+        "top_p": 0.5
+    },
+    "primary_agent": {
+        "max_tokens": 8000,
+        "model": "oss120",
+        "n": 1,
+        "price": {
+            "cache_read": 0,
+            "cache_write": 0,
+            "input": 0.33,
+            "output": 0.71
+        },
+        "temperature": 0.3,
+        "top_p": 0.5
+    },
+    "assistant": {
+        "max_tokens": 8000,
+        "model": "nemotron-120b",
+        "n": 1,
+        "price": {
+            "cache_read": 0,
+            "cache_write": 0,
+            "input": 0.33,
+            "output": 0.71
+        },
+        "reasoning": {},
+        "temperature": 0.4,
+        "top_p": 0.6
+    },
+    "generator": {
+        "max_tokens": 8192,
+        "model": "planner",
+        "n": 1,
+        "price": {
+            "cache_read": 0,
+            "cache_write": 0,
+            "input": 0.33,
+            "output": 0.71
+        },
+        "temperature": 0.5,
+        "top_p": 0.7
+    },
+    "refiner": {
+        "max_tokens": 8000,
+        "model": "nemotron-120b",
+        "n": 1,
+        "price": {
+            "cache_read": 0,
+            "cache_write": 0,
+            "input": 0.33,
+            "output": 0.71
+        },
+        "temperature": 0.7,
+        "top_p": 0.8
+    },
+    "adviser": {
+        "max_tokens": 8000,
+        "model": "planner",
+        "n": 1,
+        "price": {
+            "cache_read": 0,
+            "cache_write": 0,
+            "input": 0.33,
+            "output": 0.71
+        },
+        "reasoning": {},
+        "temperature": 0.4,
+        "top_p": 0.6
+    },
+    "reflector": {
+        "max_tokens": 8000,
+        "model": "recovery",
+        "n": 1,
+        "price": {
+            "cache_read": 0,
+            "cache_write": 0,
+            "input": 0.33,
+            "output": 0.71
+        },
+        "temperature": 0.3,
+        "top_p": 0.5
+    },
+    "searcher": {
+        "max_tokens": 8000,
+        "model": "searcher",
+        "n": 1,
+        "price": {
+            "cache_read": 0,
+            "cache_write": 0,
+            "input": 0.17,
+            "output": 0.36
+        },
+        "temperature": 0.7,
+        "top_p": 0.8
+    },
+    "enricher": {
+        "max_tokens": 8000,
+        "model": "searcher",
+        "n": 1,
+        "price": {
+            "cache_read": 0,
+            "cache_write": 0,
+            "input": 0.17,
+            "output": 0.36
+        },
+        "temperature": 0.7,
+        "top_p": 0.8
+    },
+    "coder": {
+        "max_tokens": 12000,
+        "model": "or-deepseek",
+        "n": 1,
+        "price": {
+            "cache_read": 0,
+            "cache_write": 0,
+            "input": 0.33,
+            "output": 0.71
+        },
+        "temperature": 0.2,
+        "top_p": 0.1
+    },
+    "installer": {
+        "max_tokens": 12000,
+        "model": "or-deepseek",
+        "n": 1,
+        "price": {
+            "cache_read": 0,
+            "cache_write": 0,
+            "input": 0.17,
+            "output": 0.36
+        },
+        "temperature": 0.2,
+        "top_p": 0.1
+    },
+    "pentester": {
+        "max_tokens": 8000,
+        "model": "local-pentester",
+        "n": 1,
+        "price": {
+            "cache_read": 0,
+            "cache_write": 0,
+            "input": 0,
+            "output": 0
+        },
+        "temperature": 0.3,
+        "top_p": 0.5
+    }
+}
