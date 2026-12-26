@@ -5,6 +5,7 @@ moves and patch/client changes so any shipped image is traceable.
 
 ## [unreleased]
 ### Changed
+- Docker label namespace `com.pentagi-custom.*` -> `com.ronin.*` (Dockerfile.overlay).
 - Rebrand: repo/product renamed to **ronin** (GitHub shainzuo/ronin, dir ~/ronin).
 - Image repo renamed `pentagi:<client>` -> `ronin:<client>` (configurable via
   IMAGE_REPO env, default `ronin`) in build.sh/deploy.sh and client env examples.
