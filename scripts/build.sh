@@ -17,6 +17,9 @@ IMAGE_REPO="${IMAGE_REPO:-ronin}"   # product brand; override via env if needed
 IMAGE="$IMAGE_REPO:$CLIENT"
 REPO_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo nogit)"
 BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# Version from the nearest git tag (strip leading 'v'); -dirty/-N-g<sha> if ahead
+# of the tag or with uncommitted changes. Empty only if git/describe unavailable.
+VERSION="$(git describe --tags --always --dirty 2>/dev/null | sed 's/^v//')"
 
 echo ">> upstream $UPSTREAM_COMMIT  base $BASE_IMAGE  client $CLIENT  repo $REPO_SHA"
 
@@ -56,5 +59,21 @@ docker build \
   "$WORK"
 
 echo ">> built $IMAGE"
+
+# Also apply an immutable version tag from git describe, e.g. ronin:0.1.0.
+# NOTE: this tag is NOT client-scoped -- building a different client at the same
+# version would move it. Set VERSION_TAG_SCOPE=client for ronin:<version>-<client>.
+if [ -n "$VERSION" ]; then
+  if [ "${VERSION_TAG_SCOPE:-}" = "client" ]; then
+    VIMAGE="$IMAGE_REPO:$VERSION-$CLIENT"
+  else
+    VIMAGE="$IMAGE_REPO:$VERSION"
+  fi
+  docker tag "$IMAGE" "$VIMAGE"
+  echo ">> also tagged $VIMAGE  (from git describe)"
+else
+  echo ">> (no git describe version available; skipped version tag)"
+fi
+
 docker image inspect "$IMAGE" --format '   labels: {{json .Config.Labels}}' 2>/dev/null || true
 echo ">> next: scripts/deploy.sh $CLIENT   (and confirm live DB goose level == $MIGRATION_LEVEL first)"

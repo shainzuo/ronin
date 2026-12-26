@@ -4,6 +4,10 @@ All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
 ## [unreleased]
+### Added
+- build.sh also applies an immutable version tag from `git describe`
+  (`ronin:<version>`, leading `v` stripped). Set `VERSION_TAG_SCOPE=client` for
+  `ronin:<version>-<client>`. Skipped if git/describe unavailable.
 
 ## [0.1.0] - 2026-12-26
 First tagged release of the **ronin** overlay-build system.
