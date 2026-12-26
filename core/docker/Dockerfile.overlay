@@ -1,0 +1,25 @@
+# Overlay build: compile ONLY the patched Go binary and drop it onto the
+# official pre-built base image. Reuses frontend, entrypoint, migrations, assets.
+# Build context MUST be a patched upstream checkout (scripts/build.sh handles that).
+ARG GO_IMAGE=golang:1.26-bookworm
+ARG BASE_IMAGE=vxcontrol/pentagi:latest-ce
+
+FROM ${GO_IMAGE} AS build
+ENV CGO_ENABLED=0
+WORKDIR /app/backend
+COPY backend/go.mod backend/go.sum ./
+RUN go mod download
+COPY backend/ .
+RUN go build -trimpath -o /pentagi ./cmd/pentagi
+
+FROM ${BASE_IMAGE}
+COPY --from=build /pentagi /opt/pentagi/bin/pentagi
+# Build provenance: trace any running container back to an exact repo state.
+ARG UPSTREAM_COMMIT=unknown
+ARG REPO_SHA=unknown
+ARG CLIENT=unknown
+ARG BUILD_DATE=unknown
+LABEL com.pentagi-custom.upstream_commit="${UPSTREAM_COMMIT}" \
+      com.pentagi-custom.repo_sha="${REPO_SHA}" \
+      com.pentagi-custom.client="${CLIENT}" \
+      com.pentagi-custom.build_date="${BUILD_DATE}"

@@ -1,0 +1,12 @@
+# Upstream working checkout (fetched by build.sh, never committed)
+.upstream/
+# Secrets & deployment env -- NEVER commit
+*.env
+!*.env.example
+secrets/
+*.key
+*.pem
+# Rendered/transient
+/tmp/
+*.log
+.DS_Store

@@ -1,0 +1,77 @@
+diff --git a/backend/pkg/controller/context.go b/backend/pkg/controller/context.go
+index a34f260..cc5c3fb 100644
+--- a/backend/pkg/controller/context.go
++++ b/backend/pkg/controller/context.go
+@@ -31,6 +31,14 @@ type FlowContext struct {
+ 	TermLog    FlowTermLogWorker
+ 	MsgLog     FlowMsgLogWorker
+ 	Screenshot FlowScreenshotWorker
++
++	// RefreshProvider, when set, re-resolves the flow's provider from the live
++	// DB configuration and swaps it in when the configuration behind the name
++	// changed. It lets a running flow pick up provider/model config changes
++	// between units of autonomous work (per subtask), not only on user input.
++	// Cheap when nothing changed: GetProvider rebuilds config without an API
++	// call and SetProvider is a no-op on an identical configuration.
++	RefreshProvider func(context.Context)
+ }
+ 
+ type TaskContext struct {
+diff --git a/backend/pkg/controller/flow.go b/backend/pkg/controller/flow.go
+index 1488aa7..39e2930 100644
+--- a/backend/pkg/controller/flow.go
++++ b/backend/pkg/controller/flow.go
+@@ -303,6 +303,17 @@ func buildFlowWorker(
+ 		}),
+ 	}
+ 
++	flowCtx.RefreshProvider = func(rctx context.Context) {
++		prv, err := fwc.provs.GetProvider(rctx, flowCtx.Provider.Name(), flowCtx.UserID)
++		if err != nil {
++			fw.logger.WithError(err).Debug("live provider refresh: resolve failed, keeping current provider")
++			return
++		}
++		if err := fw.switchProvider(rctx, prv); err != nil {
++			fw.logger.WithError(err).Warn("live provider refresh: switch failed, keeping current provider")
++		}
++	}
++
+ 	if err := executor.Prepare(ctx); err != nil {
+ 		return nil, wrapErrorEndSpan(ctx, flowSpan, "failed to prepare flow resources", err)
+ 	}
+@@ -472,6 +483,17 @@ func LoadFlowWorker(ctx context.Context, flow database.Flow, fwc flowWorkerCtx)
+ 		}),
+ 	}
+ 
++	flowCtx.RefreshProvider = func(rctx context.Context) {
++		prv, err := fwc.provs.GetProvider(rctx, flowCtx.Provider.Name(), flowCtx.UserID)
++		if err != nil {
++			fw.logger.WithError(err).Debug("live provider refresh: resolve failed, keeping current provider")
++			return
++		}
++		if err := fw.switchProvider(rctx, prv); err != nil {
++			fw.logger.WithError(err).Warn("live provider refresh: switch failed, keeping current provider")
++		}
++	}
++
+ 	if err := executor.Prepare(ctx); err != nil {
+ 		return nil, wrapErrorEndSpan(ctx, flowSpan, "failed to prepare flow resources", err)
+ 	}
+diff --git a/backend/pkg/controller/task.go b/backend/pkg/controller/task.go
+index 0d69a81..4ff532f 100644
+--- a/backend/pkg/controller/task.go
++++ b/backend/pkg/controller/task.go
+@@ -399,6 +399,13 @@ func (tw *taskWorker) Run(ctx context.Context) error {
+ 			return err
+ 		}
+ 
++		// Pick up any live provider/model config change before running the next
++		// subtask, so a running flow is not pinned to the configuration it had
++		// when it was created. No-op when nothing changed.
++		if tw.taskCtx.RefreshProvider != nil {
++			tw.taskCtx.RefreshProvider(ctx)
++		}
++
+ 		if err := st.Run(ctx); err != nil {
+ 			tw.handleInterrupting(err)
+ 			return err

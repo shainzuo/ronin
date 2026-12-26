@@ -1,0 +1,13 @@
+# Upstream base this repo patches. Everything is pinned for reproducibility.
+# Bump = change these values, run scripts/build.sh, re-test migrations, deploy.
+
+UPSTREAM_REPO=https://github.com/vxcontrol/pentagi.git
+UPSTREAM_COMMIT=bfe9bf15a5748c71d265cad6c1ef8eab293ce98b
+UPSTREAM_TAG=main
+# Pre-built base image our overlay compiles the patched binary onto (Community Edition):
+BASE_IMAGE=vxcontrol/pentagi:latest-ce
+# Go toolchain image (matches upstream go.mod directive):
+GO_IMAGE=golang:1.26-bookworm
+# DB migration level present in this upstream pin (goose version_id).
+# Build is schema-safe only when your live DB goose_db_version MAX == this.
+MIGRATION_LEVEL=20260722
