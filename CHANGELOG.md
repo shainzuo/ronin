@@ -5,6 +5,9 @@ moves and patch/client changes so any shipped image is traceable.
 
 ## [unreleased]
 ### Added
+- deploy.sh: `--version <v>` and `--image <ref>` flags to deploy a pinned
+  release without abusing the client arg as a tag; positional `<client>` still
+  works. `--help`, `--client`, `--compose-dir` supported.
 - build.sh also applies an immutable version tag from `git describe`
   (`ronin:<version>`, leading `v` stripped). Set `VERSION_TAG_SCOPE=client` for
   `ronin:<version>-<client>`. Skipped if git/describe unavailable.

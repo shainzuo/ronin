@@ -2,16 +2,43 @@
 # Swap the running pentagi container to ronin:<client> WITHOUT needing the
 # root-owned .env. Rebuilds compose's env from the running container + pgvector,
 # so compose never reads .env. Validated approach (2026-12-26).
-# Usage: scripts/deploy.sh <client> [compose_dir]
+# Usage:
+#   scripts/deploy.sh <client> [compose_dir]        # deploy ronin:<client>  (rolling)
+#   scripts/deploy.sh --version 0.1.0 [compose_dir] # deploy ronin:0.1.0     (release)
+#   scripts/deploy.sh --image ronin:0.1.0 [compose_dir]  # deploy an explicit image ref
+# --version/--image are self-documenting ways to pin a release without abusing the
+# client arg as a tag. IMAGE_REPO (default ronin) sets the repo for --version.
 set -euo pipefail
 
-CLIENT="${1:?usage: deploy.sh <client> [compose_dir]}"
-COMPOSE_DIR="${2:-/Users/seyiajibola/pentagi}"
 IMAGE_REPO="${IMAGE_REPO:-ronin}"
-IMAGE="$IMAGE_REPO:$CLIENT"
+CLIENT=""; VERSION=""; IMAGE=""; COMPOSE_DIR=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --version|-v) VERSION="${2:?--version needs a value}"; shift 2 ;;
+    --image|-i)   IMAGE="${2:?--image needs a value}"; shift 2 ;;
+    --client|-c)  CLIENT="${2:?--client needs a value}"; shift 2 ;;
+    --compose-dir) COMPOSE_DIR="${2:?--compose-dir needs a value}"; shift 2 ;;
+    -h|--help) grep '^#' "$0" | grep -v '^#!' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --*) echo "unknown flag: $1"; exit 1 ;;
+    *)  # positional: first = client (if not already set by a flag), second = compose_dir
+        if [ -z "$CLIENT" ] && [ -z "$VERSION" ] && [ -z "$IMAGE" ]; then CLIENT="$1";
+        elif [ -z "$COMPOSE_DIR" ]; then COMPOSE_DIR="$1";
+        else echo "unexpected argument: $1"; exit 1; fi
+        shift ;;
+  esac
+done
+COMPOSE_DIR="${COMPOSE_DIR:-/Users/seyiajibola/pentagi}"
+
+# Resolve the image to deploy (precedence: --image > --version > client)
+if [ -n "$IMAGE" ]; then :
+elif [ -n "$VERSION" ]; then IMAGE="$IMAGE_REPO:${VERSION#v}"
+elif [ -n "$CLIENT" ]; then IMAGE="$IMAGE_REPO:$CLIENT"
+else echo "usage: deploy.sh <client> | --version <v> | --image <ref> [compose_dir]"; exit 1; fi
+
 export DOCKER_HOST="${DOCKER_HOST:-unix:///var/run/docker.sock}"
 
-docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "image $IMAGE not found -- run scripts/build.sh $CLIENT first"; exit 1; }
+docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "image $IMAGE not found -- build it first (scripts/build.sh <client>)"; exit 1; }
+echo ">> deploying $IMAGE  (compose: $COMPOSE_DIR)"
 
 REND="$(mktemp /tmp/pentagi-render.XXXXXX.env)"; chmod 600 "$REND"
 trap 'rm -f "$REND"' EXIT
