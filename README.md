@@ -1,6 +1,7 @@
-# pentagi-custom
+# ronin
 
-A reproducible build system for customised PentAGI images. Your engine changes
+**ronin** is the product brand for this reproducible overlay-build system that
+produces a customised, per-client offensive-security platform. Your engine changes
 live as **patches on top of a pinned upstream**; each client gets its own layer
 on top of a shared core. No fork, no vendored upstream tree, no secrets in git.
 
