@@ -1,7 +1,7 @@
 # Client: internal (client zero)
 
 Your own build. Currently = upstream@pin + core/patches (live-provider-refresh),
-deployed as `pentagi:dev` on 2026-12-26 (rename to `pentagi:internal` on next build).
+deployed as `ronin:internal` on 2026-12-26 (was `pentagi:dev`/`pentagi:internal`; image repo rebranded to `ronin`).
 
 Provider/model config is captured (non-secret) in provider-config/:
 - `agents.json`  — snapshot of providers.config id=1 (model map, limits, prices). 2026-12-26.

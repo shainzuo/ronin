@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a client image: upstream@pin + core patches + client patches -> pentagi:<client>
+# Build a client image: upstream@pin + core patches + client patches -> ronin:<client>
 # Usage: scripts/build.sh <client>        (e.g. scripts/build.sh internal)
 set -euo pipefail
 
@@ -13,7 +13,8 @@ cd "$ROOT"
 set -a; . ./UPSTREAM; set +a
 
 WORK="$ROOT/.upstream"        # gitignored working checkout of upstream
-IMAGE="pentagi:$CLIENT"
+IMAGE_REPO="${IMAGE_REPO:-ronin}"   # product brand; override via env if needed
+IMAGE="$IMAGE_REPO:$CLIENT"
 REPO_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo nogit)"
 BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 

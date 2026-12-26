@@ -28,8 +28,8 @@ labels on every image, so a running container traces back to an exact state.
 
 ```bash
 scripts/new-client.sh acme          # scaffold clients/acme
-scripts/build.sh acme               # upstream@pin + core + acme patches -> pentagi:acme
-scripts/deploy.sh acme              # swap running container to pentagi:acme (no root .env needed)
+scripts/build.sh acme               # upstream@pin + core + acme patches -> ronin:acme
+scripts/deploy.sh acme              # swap running container to ronin:acme (no root .env needed)
 scripts/revert.sh                   # back to the stock base image
 ```
 

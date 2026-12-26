@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Swap the running pentagi container to pentagi:<client> WITHOUT needing the
+# Swap the running pentagi container to ronin:<client> WITHOUT needing the
 # root-owned .env. Rebuilds compose's env from the running container + pgvector,
 # so compose never reads .env. Validated approach (2026-12-26).
 # Usage: scripts/deploy.sh <client> [compose_dir]
@@ -7,7 +7,8 @@ set -euo pipefail
 
 CLIENT="${1:?usage: deploy.sh <client> [compose_dir]}"
 COMPOSE_DIR="${2:-/Users/seyiajibola/pentagi}"
-IMAGE="pentagi:$CLIENT"
+IMAGE_REPO="${IMAGE_REPO:-ronin}"
+IMAGE="$IMAGE_REPO:$CLIENT"
 export DOCKER_HOST="${DOCKER_HOST:-unix:///var/run/docker.sock}"
 
 docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "image $IMAGE not found -- run scripts/build.sh $CLIENT first"; exit 1; }
