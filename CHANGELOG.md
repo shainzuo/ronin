@@ -4,6 +4,9 @@ All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
 ## [unreleased]
+
+## [0.1.0] - 2026-12-26
+First tagged release of the **ronin** overlay-build system.
 ### Changed
 - Docker label namespace `com.pentagi-custom.*` -> `com.ronin.*` (Dockerfile.overlay).
 - Rebrand: repo/product renamed to **ronin** (GitHub shainzuo/ronin, dir ~/ronin).
