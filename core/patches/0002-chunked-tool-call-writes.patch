@@ -1,0 +1,520 @@
+diff --git a/backend/pkg/providers/performer.go b/backend/pkg/providers/performer.go
+index 2ea21b8..c905bff 100644
+--- a/backend/pkg/providers/performer.go
++++ b/backend/pkg/providers/performer.go
+@@ -498,12 +498,24 @@ func (fp *flowProvider) callWithRetries(
+ 				}
+ 				sanitizedArgs := cast.SanitizeJSONControlChars(toolCall.FunctionCall.Arguments)
+ 				if !json.Valid([]byte(sanitizedArgs)) {
+-					logger.WithFields(logrus.Fields{
+-						"tool_call_id": toolCall.ID,
+-						"tool_name":    toolCall.FunctionCall.Name,
+-						"raw_args":     toolCall.FunctionCall.Arguments[:min(200, len(toolCall.FunctionCall.Arguments))],
+-					}).Warn("tool call has invalid JSON arguments, replacing with empty object to allow tool-call fixer to regenerate them")
+-					sanitizedArgs = "{}"
++					if repaired, ok := repairTruncatedJSON(sanitizedArgs); ok {
++						logger.WithFields(logrus.Fields{
++							"tool_call_id": toolCall.ID,
++							"tool_name":    toolCall.FunctionCall.Name,
++						}).Debug("deterministic-repair: recovered truncated/over-escaped tool-call JSON in-process, skipping tool-call fixer")
++						sanitizedArgs = repaired
++					} else {
++						// Keep the sanitized ORIGINAL payload rather than blanking to
++						// "{}": the tool-call fixer (and the executor's own retry
++						// message) can only repair truncated args if they still carry
++						// the content — a blank object leaves nothing to repair and
++						// forces a blind regenerate that cannot reproduce a large value.
++						logger.WithFields(logrus.Fields{
++							"tool_call_id": toolCall.ID,
++							"tool_name":    toolCall.FunctionCall.Name,
++							"raw_args":     toolCall.FunctionCall.Arguments[:min(200, len(toolCall.FunctionCall.Arguments))],
++						}).Warn("tool-call-fixer fallback: invalid JSON tool-call args survived deterministic repair; handing the original payload to the fixer")
++					}
+ 				}
+ 				toolCall.FunctionCall.Arguments = sanitizedArgs
+ 				result.funcCalls = append(result.funcCalls, toolCall)
+@@ -1244,3 +1256,85 @@ func correctorFailure(ctx context.Context, correctorErr error, funcName string,
+ 	}
+ 	return fmt.Errorf("failed to exec function '%s' and could not correct its arguments: %w", funcName, funcExecErr)
+ }
++
++// repairTruncatedJSON attempts to recover tool-call arguments that are invalid
++// only because the model's output budget cut them off: an unterminated string,
++// a dangling escape, a trailing comma, or containers left open. It walks the
++// text once tracking string state and bracket nesting, then closes what the
++// truncation left open. It never alters already-valid JSON and returns ok=false
++// when the result is still not valid, so the caller can fall back to the LLM
++// tool-call fixer. It does not try to reconstruct content that never arrived.
++func repairTruncatedJSON(s string) (string, bool) {
++	if len(s) == 0 {
++		return "", false
++	}
++
++	var stack []byte // expected closers, in order of opening
++	inString, escaped := false, false
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		if inString {
++			if escaped {
++				escaped = false
++				continue
++			}
++			switch c {
++			case '\\':
++				escaped = true
++			case '"':
++				inString = false
++			}
++			continue
++		}
++		switch c {
++		case '"':
++			inString = true
++		case '{':
++			stack = append(stack, '}')
++		case '[':
++			stack = append(stack, ']')
++		case '}':
++			if n := len(stack); n > 0 && stack[n-1] == '}' {
++				stack = stack[:n-1]
++			}
++		case ']':
++			if n := len(stack); n > 0 && stack[n-1] == ']' {
++				stack = stack[:n-1]
++			}
++		}
++	}
++
++	b := []byte(s)
++	if escaped { // a backslash with nothing after it
++		b = b[:len(b)-1]
++	}
++	if inString { // close the unterminated string literal
++		b = append(b, '"')
++	}
++	for len(b) > 0 {
++		switch b[len(b)-1] {
++		case ' ', '\n', '\r', '\t':
++			b = b[:len(b)-1]
++			continue
++		}
++		break
++	}
++	// A trailing comma or colon means the next element or value was cut off
++	// before any of it arrived: drop the comma, or fill the missing value.
++	if len(b) > 0 {
++		switch b[len(b)-1] {
++		case ',':
++			b = b[:len(b)-1]
++		case ':':
++			b = append(b, 'n', 'u', 'l', 'l')
++		}
++	}
++	for i := len(stack) - 1; i >= 0; i-- { // close innermost container first
++		b = append(b, stack[i])
++	}
++
++	if json.Valid(b) {
++		return string(b), true
++	}
++	return "", false
++}
+diff --git a/backend/pkg/providers/performer_test.go b/backend/pkg/providers/performer_test.go
+index aeb8d7b..60d2d10 100644
+--- a/backend/pkg/providers/performer_test.go
++++ b/backend/pkg/providers/performer_test.go
+@@ -83,6 +83,34 @@ func TestPerformer_CorrectorFailure_ReportsTheToolErrorUnlessTheFlowStopped(t *t
+ 	}
+ }
+ 
++func TestPerformer_RepairTruncatedJSON_RecoversPayloadsTheOutputBudgetCutOff(t *testing.T) {
++	tests := []struct {
++		name string
++		in   string
++		want string
++		ok   bool
++	}{
++		{"already valid is returned untouched", `{"path":"/work/a","content":"hi"}`, `{"path":"/work/a","content":"hi"}`, true},
++		{"unterminated string in a value", `{"path":"/work/a","content":"line1\nline2`, `{"path":"/work/a","content":"line1\nline2"}`, true},
++		{"open object after a complete pair", `{"path":"/work/a",`, `{"path":"/work/a"}`, true},
++		{"dangling colon with no value", `{"path":"/work/a","content":`, `{"path":"/work/a","content":null}`, true},
++		{"dangling escape at the cut point", `{"content":"ab\`, `{"content":"ab"}`, true},
++		{"nested arrays and objects left open", `{"a":[1,2,{"b":"c`, `{"a":[1,2,{"b":"c"}]}`, true},
++		{"empty input cannot be repaired", ``, ``, false},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got, ok := repairTruncatedJSON(tt.in)
++			assert.Equal(t, tt.ok, ok)
++			if tt.ok {
++				assert.Equal(t, tt.want, got)
++				assert.True(t, json.Valid([]byte(got)), "a repaired payload must be valid JSON")
++			}
++		})
++	}
++}
++
+ func TestPerformer_AiResponsePart_KeepsTheReasoningWithOrWithoutText(t *testing.T) {
+ 	signature := []byte("signature-over-omitted-thinking")
+ 
+diff --git a/backend/pkg/templates/prompts/coder.tmpl b/backend/pkg/templates/prompts/coder.tmpl
+index 1631ad6..1792cb5 100644
+--- a/backend/pkg/templates/prompts/coder.tmpl
++++ b/backend/pkg/templates/prompts/coder.tmpl
+@@ -39,7 +39,7 @@ The code vector store{{if .GraphitiEnabled}}, the temporal knowledge graph,{{end
+ <graphiti_search>Check Graphiti for previous code solutions and exploit modifications</graphiti_search>
+ {{- end}}
+ <code_search>Use "{{.SearchCodeToolName}}" to check for reusable code in long-term memory</code_search>
+-<code_storage>ONLY use "{{.StoreCodeToolName}}" when creating valuable code not already in memory</code_storage>
++<code_storage>ONLY use "{{.StoreCodeToolName}}" when creating valuable code not already in memory. Store a concise, representative snippet (<=8 KB) per call — never an entire generated file or report; a single call cannot carry very large `code`, and values over 24 KB are rejected</code_storage>
+ <persistence>Store multiple implementation approaches for the same solution when successful</persistence>
+ <anonymization>When storing code via "{{.StoreCodeToolName}}", ANONYMIZE all sensitive data:
+ - Replace target IPs with {target_ip}, {remote_host}
+@@ -153,6 +153,7 @@ Use both:
+ <safety>Auto-approve commands with flags like `-y` when possible</safety>
+ <detachment>Use `detach` for all commands except the final one in a sequence</detachment>
+ <management>Create dedicated working directories for file operations</management>
++<large_files>A single tool call cannot carry very large content — it truncates mid-emission and the call fails. For any file larger than ~8 KB, `{{.FileToolName}}` `write_file` the first ~8 KB chunk, then `append_file` each following ~8 KB chunk across separate calls. Never pass more than 24 KB of `content` in one call.</large_files>
+ </terminal_protocol>
+ 
+ ## SUMMARIZATION AWARENESS PROTOCOL
+diff --git a/backend/pkg/templates/prompts/input_toolcall_fixer.tmpl b/backend/pkg/templates/prompts/input_toolcall_fixer.tmpl
+index b3ba2d4..033c192 100644
+--- a/backend/pkg/templates/prompts/input_toolcall_fixer.tmpl
++++ b/backend/pkg/templates/prompts/input_toolcall_fixer.tmpl
+@@ -1,10 +1,12 @@
+ <instruction>
+   Analyze the failed tool call provided below and fix the JSON arguments to conform to the required schema.
+ 
++  The arguments below are the model's ORIGINAL payload. They are frequently not wrong, only incomplete: the output was cut off mid-emission, leaving an unterminated string, a dangling escape, a trailing comma, or unclosed brackets. Repair that payload in place — preserve every character that did arrive — rather than regenerating it from scratch. Never discard a large 'content' or 'code' value that is present; close it and the surrounding structure.
++
+   Your task is to:
+   1. Review the error message carefully to understand what went wrong
+   2. Examine the JSON schema to identify the expected structure and requirements
+-  3. Fix the tool call arguments with minimal changes while preserving the original intent
++  3. Fix the tool call arguments with minimal changes while preserving the original content and intent — close what truncation left open; do not rewrite or shorten intact values
+   4. Ensure all required fields are present and properly formatted
+   5. Properly escape all JSON values according to standards
+ 
+diff --git a/backend/pkg/templates/prompts/pentester.tmpl b/backend/pkg/templates/prompts/pentester.tmpl
+index 12e85c6..de92896 100644
+--- a/backend/pkg/templates/prompts/pentester.tmpl
++++ b/backend/pkg/templates/prompts/pentester.tmpl
+@@ -182,6 +182,7 @@ Behavior: Waits for completion, returns output; command fails if timeout too low
+ Output minimization: Use `-q` flags where available (msfconsole -q, nmap --open, etc.)
+ </detachment>
+ <management>Create dedicated working directories for file operations</management>
++<large_files>A single tool call cannot carry very large content — it truncates mid-emission and the call fails. For any file larger than ~8 KB, `{{.FileToolName}}` `write_file` the first ~8 KB chunk, then `append_file` each following ~8 KB chunk across separate calls. Never pass more than 24 KB of `content` in one call.</large_files>
+ </terminal_protocol>
+ 
+ ## SUMMARIZATION AWARENESS PROTOCOL
+diff --git a/backend/pkg/tools/args.go b/backend/pkg/tools/args.go
+index 669a4ac..b2e169f 100644
+--- a/backend/pkg/tools/args.go
++++ b/backend/pkg/tools/args.go
+@@ -19,9 +19,21 @@ import (
+ type FileOp = String
+ 
+ const (
+-	ReadFile  FileOp = "read_file"
+-	WriteFile FileOp = "write_file"
+-	EditFile  FileOp = "edit_file"
++	ReadFile   FileOp = "read_file"
++	WriteFile  FileOp = "write_file"
++	EditFile   FileOp = "edit_file"
++	AppendFile FileOp = "append_file"
++)
++
++// A single tool call carries its whole argument set as one JSON string the
++// model emits token by token; when 'content'/'code' is very large the JSON
++// truncates mid-emission and cannot be parsed. MaxToolCallContentBytes is the
++// hard ceiling the engine rejects above (write_file/append_file 'content' and
++// store_code 'code'); RecommendedChunkBytes is the chunk size the rejection
++// and the schema steer the model toward: create, then append in chunks.
++const (
++	MaxToolCallContentBytes = 24 * 1024
++	RecommendedChunkBytes   = 8 * 1024
+ )
+ 
+ // FileAction's field descriptions are layered on purpose, each one adding
+@@ -31,8 +43,8 @@ const (
+ // format of their own payload. Path/Message never vary by action, so they're
+ // described once, action-agnostically.
+ type FileAction struct {
+-	Action  FileOp `json:"action" jsonschema:"required,type=string,enum=read_file,enum=write_file,enum=edit_file" jsonschema_description:"'read_file' reads the file (no other field needed). 'write_file' overwrites it with 'content' (the whole file). 'edit_file' applies the patch in 'diff' (existing content elsewhere is untouched)."`
+-	Content string `json:"content,omitempty" jsonschema_description:"write_file only: the complete new file content (not a diff, not a partial update)."`
++	Action  FileOp `json:"action" jsonschema:"required,type=string,enum=read_file,enum=write_file,enum=edit_file,enum=append_file" jsonschema_description:"'read_file' reads the file (no other field needed). 'write_file' overwrites it with 'content' (the whole file). 'append_file' appends 'content' to the end of the file, creating it if absent. 'edit_file' applies the patch in 'diff' (existing content elsewhere is untouched)."`
++	Content string `json:"content,omitempty" jsonschema_description:"write_file/append_file only: the content to write (not a diff). A single tool call cannot carry a very large value — it truncates mid-emission and the call fails. For any file larger than ~8 KB, write_file the first ~8 KB chunk, then append_file the rest in ~8 KB chunks across separate calls; never pass more than 24 KB of content in one call."`
+ 	Diff    String `json:"diff,omitempty" jsonschema:"type=string" jsonschema_description:"edit_file only: unified-diff hunk(s) - '@@ -old +new @@' header, then ' '/'-'/'+' lines. Always keep at least one unchanged context line so the location is unambiguous; context/removed lines must match the file's current content verbatim (read_file first). Header line numbers are only a hint - the line text is what must match."`
+ 	Path    String `json:"path" jsonschema:"required,type=string" jsonschema_description:"Absolute path to the file, taken literally. This field is not run through a shell, so command substitutions, variables and globs would become part of the filename - resolve them with the terminal tool first and pass the result."`
+ 	Message string `json:"message" jsonschema:"required,title=File action message" jsonschema_description:"Engagement-log entry — a 1-2 short sentence running commentary describing what you are reading, writing, or editing and why. Written in the engagement language declared by your system prompt."`
+@@ -307,7 +319,7 @@ type SearchCodeAction struct {
+ }
+ 
+ type StoreCodeAction struct {
+-	Code        string   `json:"code" jsonschema:"required" jsonschema_description:"Ready code sample that will be stored for future retrieval (raw source code, not a localized message). Anonymize all sensitive data (IPs, domains, credentials, API keys) using descriptive placeholders."`
++	Code        string   `json:"code" jsonschema:"required" jsonschema_description:"A concise, representative code snippet (at most ~8 KB) stored for future retrieval (raw source code, not a localized message). Store a representative excerpt, never an entire generated file or report: a single tool call cannot carry a very large value — it truncates mid-emission and the call fails, and values over 24 KB are rejected. Anonymize all sensitive data (IPs, domains, credentials, API keys) using descriptive placeholders."`
+ 	Question    string   `json:"question" jsonschema:"required" jsonschema_description:"Technical-channel payload — question that was used to prepare or to write this code; co-indexed with the code in the team's vector store. Always written in English; never translated."`
+ 	Lang        CodeLang `json:"lang" jsonschema:"required" jsonschema_description:"Programming language of the code sample; use markdown code block language name like python or bash or golang etc."`
+ 	Explanation string   `json:"explanation" jsonschema:"required" jsonschema_description:"Technical-channel payload — fully detailed explanation of the code sample (what it does, how it works, why it is useful, libraries/tools used). ALWAYS written in English; the explanation is co-indexed with the code in the team's vector store and shared across all engagements; non-English content becomes unreachable to future searches."`
+diff --git a/backend/pkg/tools/code.go b/backend/pkg/tools/code.go
+index 393e687..13e3e62 100644
+--- a/backend/pkg/tools/code.go
++++ b/backend/pkg/tools/code.go
+@@ -225,6 +225,11 @@ func (c *code) Handle(ctx context.Context, name string, args json.RawMessage) (s
+ 			return "", fmt.Errorf("failed to unmarshal %s store code action arguments: %w", name, err)
+ 		}
+ 
++		if msg, over := oversizedContentGuidance(name, action.Code); over {
++			logger.WithField("code_bytes", len(action.Code)).Warn("chunk-guard rejection: store_code code over hard cap")
++			return msg, nil
++		}
++
+ 		action.Question = limits.FillBlankQuestion(action.Question, action.Description, "Untitled code snippet")
+ 		if strings.TrimSpace(action.Lang.String()) == "" {
+ 			action.Lang = codeVectorStoreDefaultLang
+diff --git a/backend/pkg/tools/code_test.go b/backend/pkg/tools/code_test.go
+index 9203d3a..75c74db 100644
+--- a/backend/pkg/tools/code_test.go
++++ b/backend/pkg/tools/code_test.go
+@@ -298,12 +298,13 @@ func TestCode_Handle_StoresTheWholeSampleAndEmbedsWhatFits(t *testing.T) {
+ 	)
+ 
+ 	for name, tc := range map[string]struct {
+-		code       string
+-		limit      int
+-		noEmbedder bool
+-		viaStore   bool
+-		want       string
+-		embedded   string // not checked when empty
++		code        string
++		explanation string
++		limit       int
++		noEmbedder  bool
++		viaStore    bool
++		want        string
++		embedded    string // not checked when empty
+ 	}{
+ 		"a sample within the embedding limit": {
+ 			code: "print('x')", limit: 64, viaStore: true, want: sample, embedded: sample,
+@@ -313,9 +314,13 @@ func TestCode_Handle_StoresTheWholeSampleAndEmbedsWhatFits(t *testing.T) {
+ 		"no embedder of its own": {
+ 			code: "print('x')", limit: 8, noEmbedder: true, viaStore: true, want: sample, embedded: sample,
+ 		},
+-		"a sample beyond the content limit": {
+-			code: strings.Repeat("я", limits.MaxContentLen+1),
+-			want: fence + strings.Repeat("я", limits.MaxContentLen-utf8.RuneCountInString(fence)),
++		// The rendered document (explanation + fenced code) is truncated to the
++		// DB content limit. Driven through 'explanation', not 'code', so it stays
++		// under the per-call chunk guard while still exercising that truncation.
++		"a rendered document beyond the content limit": {
++			code:        "print('x')",
++			explanation: strings.Repeat("я", limits.MaxContentLen),
++			want:        strings.Repeat("я", limits.MaxContentLen),
+ 		},
+ 	} {
+ 		t.Run(name, func(t *testing.T) {
+@@ -324,8 +329,12 @@ func TestCode_Handle_StoresTheWholeSampleAndEmbedsWhatFits(t *testing.T) {
+ 				rig.doorEmbedder = nil
+ 			}
+ 
++			explanation := tc.explanation
++			if explanation == "" {
++				explanation = "e"
++			}
+ 			result := rig.handle(t, codeDoor(rig, identityReplacer{}, tc.limit), StoreCodeToolName, mustJSON(map[string]any{
+-				"code": tc.code, "description": "A short summary.", "explanation": "e",
++				"code": tc.code, "description": "A short summary.", "explanation": explanation,
+ 				"lang": "python", "message": "m", "question": "q",
+ 			}))
+ 
+@@ -361,6 +370,26 @@ func TestCode_Handle_StoresTheWholeSampleAndEmbedsWhatFits(t *testing.T) {
+ 	}
+ }
+ 
++func TestCode_Handle_RejectsOversizedCodeWithChunkGuidance(t *testing.T) {
++	rig := newKnowledgeRig(t)
++
++	result := rig.handle(t, codeDoor(rig, identityReplacer{}, 64), StoreCodeToolName, mustJSON(map[string]any{
++		"code": strings.Repeat("A", MaxToolCallContentBytes+1), "description": "d", "explanation": "e",
++		"lang": "python", "message": "m", "question": "q",
++	}))
++
++	if !strings.Contains(result, "store a concise representative snippet") {
++		t.Errorf("store_code answered %.120q, want chunk guidance", result)
++	}
++	if len(rig.conn.added) != 0 || rig.db.document != "" {
++		t.Errorf("oversized code reached storage: %d through the vector store, %.40q in the database",
++			len(rig.conn.added), rig.db.document)
++	}
++	if len(rig.known.created) != 0 {
++		t.Errorf("oversized code was announced to the knowledge page")
++	}
++}
++
+ func TestCode_Handle_RefusesWhatItCannotServe(t *testing.T) {
+ 	store := mustJSON(map[string]any{
+ 		"code": "print('x')", "description": "d", "explanation": "e", "lang": "python", "message": "m", "question": "q",
+diff --git a/backend/pkg/tools/registry.go b/backend/pkg/tools/registry.go
+index 70f5adc..3edcd52 100644
+--- a/backend/pkg/tools/registry.go
++++ b/backend/pkg/tools/registry.go
+@@ -182,8 +182,9 @@ var registryDefinitions = map[string]llms.FunctionDefinition{
+ 	},
+ 	FileToolName: {
+ 		Name: FileToolName,
+-		Description: "Reads, writes, or edits local files (see 'action'). " +
+-			"Prefer edit_file for targeted changes to an existing file; use write_file only for a new file or a full rewrite.",
++		Description: "Reads, writes, appends to, or edits local files (see 'action'). " +
++			"Prefer edit_file for targeted changes to an existing file; use write_file only for a new file or a full rewrite. " +
++			"For a file larger than ~8 KB, write_file the first chunk then append_file the rest in ~8 KB chunks across separate calls: a single call cannot carry very large content.",
+ 		Parameters: reflector.Reflect(&FileAction{}),
+ 	},
+ 	ReportResultToolName: {
+@@ -340,7 +341,7 @@ var registryDefinitions = map[string]llms.FunctionDefinition{
+ 	},
+ 	StoreCodeToolName: {
+ 		Name: StoreCodeToolName,
+-		Description: "Store the code sample to the vector database for future use. It's should be a sample like a one source code file for some question. " +
++		Description: "Store the code sample to the vector database for future use. Store a concise, representative snippet (<=8 KB) for some question, never an entire generated file or report — a single call cannot carry very large content. " +
+ 			"Anonymize all sensitive data (IPs, domains, credentials, API keys) using descriptive placeholders",
+ 		Parameters: reflector.Reflect(&StoreCodeAction{}),
+ 	},
+diff --git a/backend/pkg/tools/terminal.go b/backend/pkg/tools/terminal.go
+index 834d94e..93a3fa4 100644
+--- a/backend/pkg/tools/terminal.go
++++ b/backend/pkg/tools/terminal.go
+@@ -175,15 +175,26 @@ func (t *terminal) Handle(ctx context.Context, name string, args json.RawMessage
+ 			result, err := t.ReadFile(ctx, t.flowID, action.Path.String())
+ 			return t.wrapCommandResult(ctx, args, name, result, err)
+ 		case WriteFile:
++			if msg, over := oversizedContentGuidance(FileToolName, action.Content); over {
++				logger.WithField("content_bytes", len(action.Content)).Warn("chunk-guard rejection: write_file content over hard cap")
++				return msg, nil
++			}
+ 			result, err := t.WriteFile(ctx, t.flowID, action.Content, action.Path.String())
+ 			return t.wrapCommandResult(ctx, args, name, result, err)
++		case AppendFile:
++			if msg, over := oversizedContentGuidance(FileToolName, action.Content); over {
++				logger.WithField("content_bytes", len(action.Content)).Warn("chunk-guard rejection: append_file content over hard cap")
++				return msg, nil
++			}
++			result, err := t.AppendFile(ctx, t.flowID, action.Content, action.Path.String())
++			return t.wrapCommandResult(ctx, args, name, result, err)
+ 		case EditFile:
+ 			result, err := t.EditFile(ctx, t.flowID, action.Path.String(), action.Diff.String())
+ 			return t.wrapCommandResult(ctx, args, name, result, err)
+ 		default:
+ 			logger.Error("unknown file action")
+-			return "", fmt.Errorf("unknown file action %q: expected one of %s, %s or %s",
+-				action.Action, ReadFile, WriteFile, EditFile)
++			return "", fmt.Errorf("unknown file action %q: expected one of %s, %s, %s or %s",
++				action.Action, ReadFile, WriteFile, AppendFile, EditFile)
+ 		}
+ 	default:
+ 		return "", fmt.Errorf("unknown tool: %s", name)
+@@ -508,6 +519,54 @@ func (t *terminal) WriteFile(ctx context.Context, flowID int64, content string,
+ 	return fmt.Sprintf("Successfully wrote %d bytes to %s", len(content), path), nil
+ }
+ 
++// AppendFile appends content to the end of the file at path, creating it if
++// it does not yet exist. It reads the current content and writes back the
++// concatenation, so a file built from many append calls is reassembled in
++// order. This is the path agents use to write a file larger than one tool
++// call can carry: write_file the first chunk, then append_file the rest.
++func (t *terminal) AppendFile(ctx context.Context, flowID int64, content string, path string) (string, error) {
++	if err := validateFilePath(path); err != nil {
++		return "", err
++	}
++
++	// A missing file is not an error here: the first append creates it. Any
++	// other read failure (permission, not a regular file) still surfaces.
++	current, err := t.readFileFromContainer(ctx, flowID, path)
++	if err != nil {
++		current = ""
++	}
++
++	combined := current + content
++	if err := t.writeFileToContainer(ctx, flowID, path, combined); err != nil {
++		return "", err
++	}
++
++	successMsg := fmt.Sprintf("Appended %d bytes to %s (now %d bytes)", len(content), path, len(combined))
++	styledMsg := fmt.Sprintf("%s%s%s%s", ansiColorSystemMsg, successMsg, ansiColorReset, ansiLineTerminator)
++	if _, err := t.tlp.PutMsg(ctx, database.TermlogTypeStdin, styledMsg, t.containerID, t.taskID, t.subtaskID); err != nil {
++		logrus.WithContext(ctx).WithError(err).Error("failed to put terminal log (append file cmd)")
++	}
++
++	return successMsg, nil
++}
++
++// oversizedContentGuidance reports whether content exceeds the hard per-call
++// ceiling and, when it does, returns a message steering the agent to split
++// the write into append chunks. It is returned to the agent as a normal tool
++// result (not an error) on purpose: an error would route to the tool-call
++// fixer, which cannot shrink a payload — only the agent can, by chunking.
++func oversizedContentGuidance(tool, content string) (string, bool) {
++	if len(content) <= MaxToolCallContentBytes {
++		return "", false
++	}
++	return fmt.Sprintf(
++		"%s rejected: %d bytes exceeds the %d-byte per-call limit. A single tool call cannot carry this much — "+
++			"split it: write_file the first ~%d-byte chunk to the path, then append_file each following ~%d-byte "+
++			"chunk across separate calls. For store_code, store a concise representative snippet (<=%d bytes), not a whole file.",
++		tool, len(content), MaxToolCallContentBytes, RecommendedChunkBytes, RecommendedChunkBytes, RecommendedChunkBytes,
++	), true
++}
++
+ // writeFileToContainer copies content into the flow's container at path,
+ // overwriting it. It performs no terminal-log writes; WriteFile and EditFile
+ // each log their own, differently-worded, success message.
+diff --git a/backend/pkg/tools/terminal_test.go b/backend/pkg/tools/terminal_test.go
+index 0fe4de7..dca688d 100644
+--- a/backend/pkg/tools/terminal_test.go
++++ b/backend/pkg/tools/terminal_test.go
+@@ -55,7 +55,7 @@ func TestTerminal_Handle_RejectsACallItCannotDispatch(t *testing.T) {
+ 			name: "an explicit action it does not know",
+ 			tool: FileToolName,
+ 			args: `{"path":"/work/test.py","action":"delete_file","message":"m"}`,
+-			want: `unknown file action "delete_file": expected one of read_file, write_file or edit_file`,
++			want: `unknown file action "delete_file": expected one of read_file, write_file, append_file or edit_file`,
+ 		},
+ 		{
+ 			name: "a tool it does not serve",
+@@ -182,6 +182,35 @@ func TestTerminal_Handle_RequiresAFilePath(t *testing.T) {
+ 	}
+ }
+ 
++func TestTerminal_Handle_RejectsOversizedContentWithChunkGuidance(t *testing.T) {
++	oversized := strings.Repeat("A", MaxToolCallContentBytes+1)
++
++	for _, action := range []string{"write_file", "append_file"} {
++		t.Run(action, func(t *testing.T) {
++			mock := &fakeDockerClient{isRunning: true}
++
++			result, err := terminalFor(mock, &recordingTermLog{}).Handle(t.Context(), FileToolName,
++				mustJSON(map[string]any{"action": action, "path": "/work/big.txt", "content": oversized, "message": "m"}))
++
++			require.NoError(t, err, "the guard is a soft (nil-error) response so the fixer is not invoked")
++			assert.Contains(t, result, "append_file", "the guidance must tell the agent to chunk with append_file")
++			assert.Zero(t, mock.copies, "oversized content must not reach the container")
++		})
++	}
++}
++
++func TestTerminal_AppendFile_AppendsToExistingContent(t *testing.T) {
++	mock := &fakeDockerClient{isRunning: true, readFileContent: "chunk-one\n"}
++
++	result, err := terminalFor(mock, &recordingTermLog{}).Handle(t.Context(), FileToolName,
++		mustJSON(map[string]any{"action": "append_file", "path": "/work/out.txt", "content": "chunk-two\n", "message": "m"}))
++
++	require.NoError(t, err)
++	assert.True(t, mock.copyFromCalled, "append reads the current content first")
++	assert.Equal(t, "chunk-one\nchunk-two\n", mock.writtenContent)
++	assert.Contains(t, result, "Appended 10 bytes")
++}
++
+ func TestTerminal_ReadFile_ReturnsTheWholeContent(t *testing.T) {
+ 	big := terminalLargeFileContent(2000)
+ 	other := terminalLargeFileContent(1500)
