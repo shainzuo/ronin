@@ -10,3 +10,8 @@ secrets/
 /tmp/
 *.log
 .DS_Store
+*.bak
+
+# Private RE feature-intake ledger (names specific targets / evidence - never commit)
+docs/rea-intake/
+*.intake.local.md

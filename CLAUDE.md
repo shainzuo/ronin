@@ -49,10 +49,10 @@ When porting one in:
 - **Clean-room only.** Use REA evidence to understand *how a feature behaves*,
   then write **original** code that fits Ronin's patterns. Do **not** paste
   verbatim decompiled or proprietary third-party source into the repo — it carries
-  copyright/license baggage. If a request drifts toward a straight copy, flag it.
-- Record the RE **source/target** (app + version) in the CHANGELOG entry alongside
-  the patch, so every feature traces back to its origin.
-- REA is for lawful RE of software the user owns or is authorized to examine.
+  copyright risk. Clean-room addresses copyright only — not patents, EULA/anti-RE terms, trade secrets, or anti-circumvention law; treat RE plus commercial reuse as a legal question and get the practice reviewed. If a request drifts toward a straight copy, flag it.
+- Record provenance as a clean-room reimplementation in the CHANGELOG. Keep the specific RE target
+  and your authorization record in a private, git-ignored intake file — never in committed history.
+- REA is for lawful RE of software the user owns or is authorized to examine. Authorization to examine is not authorization to reproduce functionality commercially — get the practice reviewed.
 
 ## Branding & licensing
 

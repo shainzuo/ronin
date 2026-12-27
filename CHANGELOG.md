@@ -4,6 +4,21 @@ All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
 ## [unreleased]
+### Changed
+- Clean-room / RE governance hardening across the `/feature` workflow and repo
+  rules. **Why:** clean-room addresses copyright only — not patents, EULA/anti-RE
+  terms, trade secrets, or anti-circumvention law — and the specific RE target is
+  sensitive provenance that does not belong in committed history.
+  - `.claude/commands/feature.md`: adds an authorization gate (stop and flag for
+    human/legal review when intake authorization is blank or the feature is a
+    close port of a specific proprietary product); step-7 recording now writes a
+    clean-room-reimplementation provenance note instead of the RE target.
+  - `CLAUDE.md` + `docs/FEATURE_INTAKE.md`: clean-room caveated to copyright-only;
+    intake captures observable behavior only (no decompiled/proprietary source,
+    even in the intake); authorization must cover reimplementation, not just RE;
+    specific RE target + authorization record kept in a private, git-ignored file.
+  - `.gitignore`: ignore the private RE intake ledger (`docs/rea-intake/`,
+    `*.intake.local.md`) and editor `*.bak` backups.
 
 ## [0.2.0] - 2026-12-27
 ### Added

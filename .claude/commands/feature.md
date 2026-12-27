@@ -18,6 +18,8 @@ file path. Parse:
 - DONE = the acceptance check.
 If SCOPE, the home, or anything load-bearing is unclear, ask ONE short question first.
 
+AUTHORIZATION GATE: if the intake authorization is blank, or the feature is a close port of a specific proprietary product (not a generic capability), STOP and flag it for a human/legal decision before writing any code.
+
 CLEAN-ROOM RULE (non-negotiable): write ORIGINAL code that fits Ronin's patterns.
 Do NOT paste verbatim decompiled or proprietary source from the RE target into the
 repo. If the intake asks for a straight copy of third-party source, stop and flag it.
@@ -40,7 +42,7 @@ Run this loop; pause only on a failed step or an ambiguous decision:
 5. Deploy: scripts/deploy.sh <CLIENT> — confirm container up, logs clean, behavior change real.
 6. Verify against the DONE check from the intake. Report the result honestly.
 7. Record: bump the version, add a CHANGELOG.md entry (what + why + patch file +
-   the RE source/target it came from), git add -A && git commit, tag the release.
+   a clean-room-reimplementation provenance note, NOT the specific RE target — that stays in a private git-ignored intake file), git add -A && git commit, tag the release.
 8. Keep NOTICE + UPSTREAM-LICENSE.txt; brand stays Ronin, never PentAGI.
 
 Reversible via scripts/revert.sh (flips back to the stock base image). This is the
