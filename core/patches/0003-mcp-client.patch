@@ -923,3 +923,95 @@ index 0000000..e411588
 +		t.Fatalf("read back %q (isError=%v), want %q", res.Text, res.IsError, want)
 +	}
 +}
+diff --git a/backend/pkg/tools/tools.go b/backend/pkg/tools/tools.go
+index 2480a95..1c2e02c 100644
+--- a/backend/pkg/tools/tools.go
++++ b/backend/pkg/tools/tools.go
+@@ -998,6 +998,10 @@ func (fte *flowToolsExecutor) GetAssistantExecutor(cfg AssistantExecutorConfig)
+ 		summarizer:  cfg.Summarizer,
+ 	}
+ 
++	if mcpt := buildMCPTools(context.Background(), fte.cfg); mcpt.IsAvailable() {
++		mcpt.inject(ce)
++	}
++
+ 	return ce, nil
+ }
+ 
+@@ -1071,6 +1075,10 @@ func (fte *flowToolsExecutor) GetPrimaryExecutor(cfg PrimaryExecutorConfig) (Con
+ 		ce.barriers[AskUserToolName] = struct{}{}
+ 	}
+ 
++	if mcpt := buildMCPTools(context.Background(), fte.cfg); mcpt.IsAvailable() {
++		mcpt.inject(ce)
++	}
++
+ 	return ce, nil
+ }
+ 
+@@ -1175,6 +1183,10 @@ func (fte *flowToolsExecutor) GetInstallerExecutor(cfg InstallerExecutorConfig)
+ 		ce.handlers[SearchGuideToolName] = guide.Handle
+ 	}
+ 
++	if mcpt := buildMCPTools(context.Background(), fte.cfg); mcpt.IsAvailable() {
++		mcpt.inject(ce)
++	}
++
+ 	return ce, nil
+ }
+ 
+@@ -1516,6 +1528,10 @@ func (fte *flowToolsExecutor) GetSearcherExecutor(cfg SearcherExecutorConfig) (C
+ 		ce.handlers[StoreAnswerToolName] = search.Handle
+ 	}
+ 
++	if mcpt := buildMCPTools(context.Background(), fte.cfg); mcpt.IsAvailable() {
++		mcpt.inject(ce)
++	}
++
+ 	return ce, nil
+ }
+ 
+@@ -1586,6 +1602,10 @@ func (fte *flowToolsExecutor) GetGeneratorExecutor(cfg GeneratorExecutorConfig)
+ 		ce.handlers[BrowserToolName] = browser.Handle
+ 	}
+ 
++	if mcpt := buildMCPTools(context.Background(), fte.cfg); mcpt.IsAvailable() {
++		mcpt.inject(ce)
++	}
++
+ 	return ce, nil
+ }
+ 
+@@ -1656,6 +1676,10 @@ func (fte *flowToolsExecutor) GetRefinerExecutor(cfg RefinerExecutorConfig) (Con
+ 		ce.handlers[BrowserToolName] = browser.Handle
+ 	}
+ 
++	if mcpt := buildMCPTools(context.Background(), fte.cfg); mcpt.IsAvailable() {
++		mcpt.inject(ce)
++	}
++
+ 	return ce, nil
+ }
+ 
+@@ -1731,6 +1755,10 @@ func (fte *flowToolsExecutor) GetMemoristExecutor(cfg MemoristExecutorConfig) (C
+ 		ce.handlers[GraphitiSearchToolName] = graphitiSearch.Handle
+ 	}
+ 
++	if mcpt := buildMCPTools(context.Background(), fte.cfg); mcpt.IsAvailable() {
++		mcpt.inject(ce)
++	}
++
+ 	return ce, nil
+ }
+ 
+@@ -1820,6 +1848,10 @@ func (fte *flowToolsExecutor) GetEnricherExecutor(cfg EnricherExecutorConfig) (C
+ 		ce.handlers[BrowserToolName] = browser.Handle
+ 	}
+ 
++	if mcpt := buildMCPTools(context.Background(), fte.cfg); mcpt.IsAvailable() {
++		mcpt.inject(ce)
++	}
++
+ 	return ce, nil
+ }
+ 

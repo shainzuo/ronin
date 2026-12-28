@@ -20,6 +20,26 @@ moves and patch/client changes so any shipped image is traceable.
   - `.gitignore`: ignore the private RE intake ledger (`docs/rea-intake/`,
     `*.intake.local.md`) and editor `*.bak` backups.
 
+## [0.3.2] - 2026-12-28
+### Changed
+- Broadened MCP tool injection (core/patches/0003-mcp-client.patch) from the
+  coder and pentester agents to every agent-role executor: `assistant`,
+  `primary_agent`, `installer`, `searcher`, `generator`, `refiner`, `memorist`,
+  and `enricher`, in addition to the existing `coder` and `pentester`.
+  **Why:** a live end-to-end test showed the flow planner routing a file-read
+  subtask to the `installer` agent, which (scoped out) had no MCP tools and
+  failed — so MCP tools never reached the agent that actually ran. Making every
+  task-executing and interactive agent MCP-capable removes the dependency on how
+  the planner routes work, which is what "bring the MCP ecosystem into Ronin"
+  needs in practice.
+  - Deliberately excluded: `GetCustomExecutor` (a generic builder whose tool set
+    is fully caller-specified; auto-injecting would violate its contract) and
+    `GetReporterExecutor` (emits a single structured report via a barrier tool
+    and has no execution tools — external tools do not belong there and could
+    stop it from finishing the report).
+  - Still fully off unless `MCP_ENABLED=true`; each executor only gains tools
+    when the MCP manager has connected servers.
+
 ## [0.3.1] - 2026-12-28
 ### Added
 - Node.js runtime (nodejs + npm) in `core/docker/Dockerfile.overlay`, so the
