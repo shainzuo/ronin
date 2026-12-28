@@ -1,0 +1,1540 @@
+diff --git a/.env.example b/.env.example
+index c267517..3b093a6 100644
+--- a/.env.example
++++ b/.env.example
+@@ -213,10 +213,15 @@ AGENT_PLANNING_STEP_ENABLED=
+ ## OFF by default. A stdio server runs as a subprocess on the backend host, OUTSIDE the agent sandbox:
+ ## only add servers you trust. MCP_SERVERS is inline JSON in mcp.json shape ({"mcpServers":{...}});
+ ## MCP_SERVERS_CONFIG_PATH points to a file of the same shape, read when MCP_SERVERS is empty.
++## A server may instead be a remote one over HTTP: give a "url" (and optional "headers") instead of
++## a "command". The HTTP transport refuses private/loopback/link-local targets unless
++## MCP_ALLOW_PRIVATE_EGRESS=true (set it only to reach an MCP server on the host or a trusted LAN).
++## Servers are also managed from the UI at Settings -> MCP Servers (persisted under the data dir).
+ MCP_ENABLED=
+ MCP_SERVERS=
+ MCP_SERVERS_CONFIG_PATH=
+ MCP_CALL_TIMEOUT=
++MCP_ALLOW_PRIVATE_EGRESS=
+ 
+ ## HTTP proxy for every backend LLM, embedding, search and update-check call (local endpoints included);
+ ## sandboxes, the scraper and Graphiti do not use it
+diff --git a/backend/pkg/config/config.go b/backend/pkg/config/config.go
+index 255765e..0ba6179 100644
+--- a/backend/pkg/config/config.go
++++ b/backend/pkg/config/config.go
+@@ -339,10 +339,15 @@ type Config struct {
+ 	// backend host, outside the agent's Docker sandbox, so it is operator-only.
+ 	// MCPServers is inline JSON (mcp.json shape); MCPServersConfigPath is a file
+ 	// of the same shape, read when MCPServers is empty.
+-	MCPEnabled           bool   `env:"MCP_ENABLED" envDefault:"false"`
+-	MCPServers           string `env:"MCP_SERVERS"`
+-	MCPServersConfigPath string `env:"MCP_SERVERS_CONFIG_PATH"`
+-	MCPCallTimeout       int    `env:"MCP_CALL_TIMEOUT" envDefault:"60"`
++	// MCPAllowPrivateEgress lets a URL (HTTP) MCP server reach a private,
++	// loopback or link-local address. Off by default: the HTTP transport
++	// otherwise refuses inward targets (an SSRF baseline). Turn it on only to
++	// reach an MCP server on the host or a trusted private network.
++	MCPEnabled            bool   `env:"MCP_ENABLED" envDefault:"false"`
++	MCPServers            string `env:"MCP_SERVERS"`
++	MCPServersConfigPath  string `env:"MCP_SERVERS_CONFIG_PATH"`
++	MCPCallTimeout        int    `env:"MCP_CALL_TIMEOUT" envDefault:"60"`
++	MCPAllowPrivateEgress bool   `env:"MCP_ALLOW_PRIVATE_EGRESS" envDefault:"false"`
+ 
+ 	// PgxPool is the shared pgxpool.Pool for all pgvector stores. Populated by
+ 	// main after pool creation; NOT sourced from environment variables.
+diff --git a/backend/pkg/config/config_test.go b/backend/pkg/config/config_test.go
+index 0357c70..ef4d70d 100644
+--- a/backend/pkg/config/config_test.go
++++ b/backend/pkg/config/config_test.go
+@@ -168,7 +168,7 @@ func clearConfigEnv(t *testing.T) {
+ 		"EXECUTION_MONITOR_ENABLED", "EXECUTION_MONITOR_SAME_TOOL_LIMIT", "EXECUTION_MONITOR_TOTAL_TOOL_LIMIT",
+ 		"MAX_GENERAL_AGENT_TOOL_CALLS", "MAX_LIMITED_AGENT_TOOL_CALLS",
+ 		"AGENT_PLANNING_STEP_ENABLED",
+-		"MCP_ENABLED", "MCP_SERVERS", "MCP_SERVERS_CONFIG_PATH", "MCP_CALL_TIMEOUT",
++		"MCP_ENABLED", "MCP_SERVERS", "MCP_SERVERS_CONFIG_PATH", "MCP_CALL_TIMEOUT", "MCP_ALLOW_PRIVATE_EGRESS",
+ 	}
+ 	for _, v := range envVars {
+ 		t.Setenv(v, "")
+diff --git a/backend/pkg/graph/generated.go b/backend/pkg/graph/generated.go
+index 0cbf4e3..d277403 100644
+--- a/backend/pkg/graph/generated.go
++++ b/backend/pkg/graph/generated.go
+@@ -313,6 +313,7 @@ type ComplexityRoot struct {
+ 		Disabled func(childComplexity int) int
+ 		Env      func(childComplexity int) int
+ 		Error    func(childComplexity int) int
++		Headers  func(childComplexity int) int
+ 		Name     func(childComplexity int) int
+ 		Status   func(childComplexity int) int
+ 		Tools    func(childComplexity int) int
+@@ -2083,6 +2084,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
+ 		}
+ 
+ 		return e.ComplexityRoot.MCPServer.Error(childComplexity), true
++	case "MCPServer.headers":
++		if e.ComplexityRoot.MCPServer.Headers == nil {
++			break
++		}
++
++		return e.ComplexityRoot.MCPServer.Headers(childComplexity), true
+ 	case "MCPServer.name":
+ 		if e.ComplexityRoot.MCPServer.Name == nil {
+ 			break
+@@ -5362,6 +5369,8 @@ func (ec *executionContext) childFields_MCPServer(ctx context.Context, field gra
+ 		return ec.fieldContext_MCPServer_env(ctx, field)
+ 	case "url":
+ 		return ec.fieldContext_MCPServer_url(ctx, field)
++	case "headers":
++		return ec.fieldContext_MCPServer_headers(ctx, field)
+ 	case "disabled":
+ 		return ec.fieldContext_MCPServer_disabled(ctx, field)
+ 	case "status":
+@@ -12555,6 +12564,38 @@ func (ec *executionContext) fieldContext_MCPServer_url(_ context.Context, field
+ 	return graphql.NewScalarFieldContext("MCPServer", field, false, false, errors.New("field of type String does not have child fields"))
+ }
+ 
++func (ec *executionContext) _MCPServer_headers(ctx context.Context, field graphql.CollectedField, obj *model.MCPServer) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_MCPServer_headers(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.Headers, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v []*model.MCPEnvVar) graphql.Marshaler {
++			return ec.marshalNMCPEnvVar2ᚕᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPEnvVarᚄ(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_MCPServer_headers(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	fc = &graphql.FieldContext{
++		Object:     "MCPServer",
++		Field:      field,
++		IsMethod:   false,
++		IsResolver: false,
++		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.childFields_MCPEnvVar(ctx, field)
++		},
++	}
++	return fc, nil
++}
++
+ func (ec *executionContext) _MCPServer_disabled(ctx context.Context, field graphql.CollectedField, obj *model.MCPServer) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+@@ -24962,7 +25003,7 @@ func (ec *executionContext) unmarshalInputMCPServerInput(ctx context.Context, ob
+ 		asMap[k] = v
+ 	}
+ 
+-	fieldsInOrder := [...]string{"name", "command", "args", "env", "url", "disabled"}
++	fieldsInOrder := [...]string{"name", "command", "args", "env", "url", "headers", "disabled"}
+ 	for _, k := range fieldsInOrder {
+ 		v, ok := asMap[k]
+ 		if !ok {
+@@ -24978,7 +25019,7 @@ func (ec *executionContext) unmarshalInputMCPServerInput(ctx context.Context, ob
+ 			it.Name = data
+ 		case "command":
+ 			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("command"))
+-			data, err := ec.unmarshalNString2string(ctx, v)
++			data, err := ec.unmarshalOString2ᚖstring(ctx, v)
+ 			if err != nil {
+ 				return it, err
+ 			}
+@@ -25004,6 +25045,13 @@ func (ec *executionContext) unmarshalInputMCPServerInput(ctx context.Context, ob
+ 				return it, err
+ 			}
+ 			it.URL = data
++		case "headers":
++			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("headers"))
++			data, err := ec.unmarshalOMCPEnvVarInput2ᚕᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPEnvVarInputᚄ(ctx, v)
++			if err != nil {
++				return it, err
++			}
++			it.Headers = data
+ 		case "disabled":
+ 			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("disabled"))
+ 			data, err := ec.unmarshalOBoolean2ᚖbool(ctx, v)
+@@ -27192,6 +27240,11 @@ func (ec *executionContext) _MCPServer(ctx context.Context, sel ast.SelectionSet
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
++		case "headers":
++			out.Values[i] = ec._MCPServer_headers(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
+ 		case "disabled":
+ 			out.Values[i] = ec._MCPServer_disabled(ctx, field, obj)
+ 			if out.Values[i] == graphql.Null {
+diff --git a/backend/pkg/graph/mcp.go b/backend/pkg/graph/mcp.go
+index 46efe32..a7fcc9c 100644
+--- a/backend/pkg/graph/mcp.go
++++ b/backend/pkg/graph/mcp.go
+@@ -19,19 +19,24 @@ const mcpPrivilege = "settings.admin"
+ // parameters; both derive them from the same config, so the instance is shared.
+ func (r *Resolver) mcpManager(ctx context.Context) *mcp.Manager {
+ 	return mcp.Global(ctx, mcp.Params{
+-		Enabled:    r.Config.MCPEnabled,
+-		Inline:     r.Config.MCPServers,
+-		ConfigPath: r.Config.MCPServersConfigPath,
+-		StorePath:  r.Config.MCPStorePath(),
+-		Timeout:    r.Config.MCPCallTimeoutDuration(),
++		Enabled:            r.Config.MCPEnabled,
++		Inline:             r.Config.MCPServers,
++		ConfigPath:         r.Config.MCPServersConfigPath,
++		StorePath:          r.Config.MCPStorePath(),
++		Timeout:            r.Config.MCPCallTimeoutDuration(),
++		AllowPrivateEgress: r.Config.MCPAllowPrivateEgress,
+ 	})
+ }
+ 
+-func mcpViewToModel(v mcp.ServerView) *model.MCPServer {
+-	env := make([]*model.MCPEnvVar, 0, len(v.Env))
+-	for k, val := range v.Env {
+-		env = append(env, &model.MCPEnvVar{Key: k, Value: val})
++func mcpPairsToModel(pairs map[string]string) []*model.MCPEnvVar {
++	out := make([]*model.MCPEnvVar, 0, len(pairs))
++	for k, val := range pairs {
++		out = append(out, &model.MCPEnvVar{Key: k, Value: val})
+ 	}
++	return out
++}
++
++func mcpViewToModel(v mcp.ServerView) *model.MCPServer {
+ 	tools := make([]*model.MCPTool, 0, len(v.Tools))
+ 	for _, t := range v.Tools {
+ 		tools = append(tools, &model.MCPTool{Name: t.Name, Description: t.Description})
+@@ -44,8 +49,9 @@ func mcpViewToModel(v mcp.ServerView) *model.MCPServer {
+ 		Name:     v.Name,
+ 		Command:  v.Command,
+ 		Args:     args,
+-		Env:      env,
++		Env:      mcpPairsToModel(v.Env),
+ 		URL:      v.URL,
++		Headers:  mcpPairsToModel(v.Headers),
+ 		Disabled: v.Disabled,
+ 		Status:   model.MCPServerStatus(v.Status),
+ 		Error:    v.Error,
+@@ -53,28 +59,38 @@ func mcpViewToModel(v mcp.ServerView) *model.MCPServer {
+ 	}
+ }
+ 
++func mcpPairsToConfig(pairs []*model.MCPEnvVarInput) map[string]string {
++	out := map[string]string{}
++	for _, p := range pairs {
++		key := strings.TrimSpace(p.Key)
++		if key == "" {
++			continue
++		}
++		out[key] = p.Value
++	}
++	return out
++}
++
+ // mcpInputToConfig validates a management input and turns it into a server config.
++// Transport is inferred from which of command|url is set, and exactly one must be.
+ func mcpInputToConfig(input model.MCPServerInput) (string, mcp.ServerConfig, error) {
+ 	name := strings.TrimSpace(input.Name)
+ 	if name == "" {
+ 		return "", mcp.ServerConfig{}, fmt.Errorf("server name is required")
+ 	}
+-	command := strings.TrimSpace(input.Command)
++	command := ""
++	if input.Command != nil {
++		command = strings.TrimSpace(*input.Command)
++	}
+ 	url := ""
+ 	if input.URL != nil {
+ 		url = strings.TrimSpace(*input.URL)
+ 	}
+-	if command == "" && url == "" {
+-		return "", mcp.ServerConfig{}, fmt.Errorf("a stdio command is required")
+-	}
+-
+-	env := map[string]string{}
+-	for _, e := range input.Env {
+-		key := strings.TrimSpace(e.Key)
+-		if key == "" {
+-			continue
+-		}
+-		env[key] = e.Value
++	switch {
++	case command == "" && url == "":
++		return "", mcp.ServerConfig{}, fmt.Errorf("a stdio command or an http url is required")
++	case command != "" && url != "":
++		return "", mcp.ServerConfig{}, fmt.Errorf("set either a command (stdio) or a url (http), not both")
+ 	}
+ 
+ 	disabled := false
+@@ -85,8 +101,9 @@ func mcpInputToConfig(input model.MCPServerInput) (string, mcp.ServerConfig, err
+ 	return name, mcp.ServerConfig{
+ 		Command:  command,
+ 		Args:     input.Args,
+-		Env:      env,
++		Env:      mcpPairsToConfig(input.Env),
+ 		URL:      url,
++		Headers:  mcpPairsToConfig(input.Headers),
+ 		Disabled: disabled,
+ 	}, nil
+ }
+diff --git a/backend/pkg/graph/model/models_gen.go b/backend/pkg/graph/model/models_gen.go
+index a7b8b2a..db8f3d9 100644
+--- a/backend/pkg/graph/model/models_gen.go
++++ b/backend/pkg/graph/model/models_gen.go
+@@ -318,6 +318,7 @@ type MCPServer struct {
+ 	Args     []string        `json:"args"`
+ 	Env      []*MCPEnvVar    `json:"env"`
+ 	URL      string          `json:"url"`
++	Headers  []*MCPEnvVar    `json:"headers"`
+ 	Disabled bool            `json:"disabled"`
+ 	Status   MCPServerStatus `json:"status"`
+ 	Error    string          `json:"error"`
+@@ -326,10 +327,11 @@ type MCPServer struct {
+ 
+ type MCPServerInput struct {
+ 	Name     string            `json:"name"`
+-	Command  string            `json:"command"`
++	Command  *string           `json:"command,omitempty"`
+ 	Args     []string          `json:"args,omitempty"`
+ 	Env      []*MCPEnvVarInput `json:"env,omitempty"`
+ 	URL      *string           `json:"url,omitempty"`
++	Headers  []*MCPEnvVarInput `json:"headers,omitempty"`
+ 	Disabled *bool             `json:"disabled,omitempty"`
+ }
+ 
+diff --git a/backend/pkg/graph/schema.graphqls b/backend/pkg/graph/schema.graphqls
+index b1f998e..3f7f599 100644
+--- a/backend/pkg/graph/schema.graphqls
++++ b/backend/pkg/graph/schema.graphqls
+@@ -737,6 +737,7 @@ type MCPServer {
+   args: [String!]!
+   env: [MCPEnvVar!]!
+   url: String!
++  headers: [MCPEnvVar!]!
+   disabled: Boolean!
+   status: MCPServerStatus!
+   error: String!
+@@ -756,17 +757,18 @@ type MCPTool {
+ enum MCPServerStatus {
+   connected
+   disabled
+-  # a URL-only server: the HTTP/SSE transport is not implemented in this build
++  # an entry with neither a command (stdio) nor a url (http) transport
+   unsupported
+   failed
+ }
+ 
+ input MCPServerInput {
+   name: String!
+-  command: String!
++  command: String
+   args: [String!]
+   env: [MCPEnvVarInput!]
+   url: String
++  headers: [MCPEnvVarInput!]
+   disabled: Boolean
+ }
+ 
+diff --git a/backend/pkg/mcp/client.go b/backend/pkg/mcp/client.go
+index 24bb37b..c98f9ed 100644
+--- a/backend/pkg/mcp/client.go
++++ b/backend/pkg/mcp/client.go
+@@ -1,9 +1,10 @@
+ // Package mcp is a minimal Model Context Protocol (MCP) client for Ronin.
+ //
+-// It speaks JSON-RPC 2.0 over an MCP server's stdio transport (newline-delimited
+-// JSON on the subprocess's stdin/stdout) and exposes the server's tools so the
+-// agents can call them like any built-in tool. This is the stdio-first cut; the
+-// HTTP/SSE transport is intentionally not implemented here.
++// It speaks JSON-RPC 2.0 over an MCP server's transport and exposes the server's
++// tools so the agents can call them like any built-in tool. This file is the
++// stdio transport (newline-delimited JSON on a subprocess's stdin/stdout); the
++// Streamable HTTP transport lives in http_client.go. Both satisfy the session
++// interface the manager holds, and share the wire types and helpers here.
+ //
+ // Clean-room note: this is an original Go implementation written against the open
+ // MCP wire protocol. No third-party MCP client source is vendored.
+@@ -142,21 +143,40 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolDescriptor, error) {
+ // CallTool invokes a tool. arguments is the raw JSON object from the model; an
+ // empty/omitted arguments payload is sent as an empty object.
+ func (c *Client) CallTool(ctx context.Context, name string, arguments json.RawMessage) (CallResult, error) {
++	args, err := parseToolArguments(arguments)
++	if err != nil {
++		return CallResult{}, err
++	}
++	var raw toolCallResult
++	if err := c.call(ctx, "tools/call", map[string]any{"name": name, "arguments": args}, &raw); err != nil {
++		return CallResult{}, err
++	}
++	return CallResult{Text: joinTextContent(raw.Content), IsError: raw.IsError}, nil
++}
++
++// toolCallResult is the tools/call reply shape, shared by both transports.
++type toolCallResult struct {
++	Content []contentBlock `json:"content"`
++	IsError bool           `json:"isError"`
++}
++
++// parseToolArguments turns the model's raw JSON arguments into a value for the
++// tools/call params; an empty or omitted payload becomes an empty object.
++func parseToolArguments(arguments json.RawMessage) (any, error) {
+ 	var args any = map[string]any{}
+ 	if len(bytes.TrimSpace(arguments)) > 0 {
+ 		if err := json.Unmarshal(arguments, &args); err != nil {
+-			return CallResult{}, fmt.Errorf("invalid arguments: %w", err)
++			return nil, fmt.Errorf("invalid arguments: %w", err)
+ 		}
+ 	}
+-	var raw struct {
+-		Content []contentBlock `json:"content"`
+-		IsError bool           `json:"isError"`
+-	}
+-	if err := c.call(ctx, "tools/call", map[string]any{"name": name, "arguments": args}, &raw); err != nil {
+-		return CallResult{}, err
+-	}
++	return args, nil
++}
++
++// joinTextContent concatenates the text blocks of a tools/call result, newline
++// separated; non-text content (images, resources) is dropped.
++func joinTextContent(blocks []contentBlock) string {
+ 	var sb bytes.Buffer
+-	for _, b := range raw.Content {
++	for _, b := range blocks {
+ 		if b.Type == "text" {
+ 			if sb.Len() > 0 {
+ 				sb.WriteByte('\n')
+@@ -164,7 +184,7 @@ func (c *Client) CallTool(ctx context.Context, name string, arguments json.RawMe
+ 			sb.WriteString(b.Text)
+ 		}
+ 	}
+-	return CallResult{Text: sb.String(), IsError: raw.IsError}, nil
++	return sb.String()
+ }
+ 
+ // call writes a request and blocks until the matching reply arrives or ctx is
+diff --git a/backend/pkg/mcp/http_client.go b/backend/pkg/mcp/http_client.go
+new file mode 100644
+index 0000000..3aa5fc4
+--- /dev/null
++++ b/backend/pkg/mcp/http_client.go
+@@ -0,0 +1,312 @@
++package mcp
++
++// Streamable HTTP transport for MCP (spec revision 2025-03-26): a single endpoint
++// the client POSTs JSON-RPC to, whose reply is either an application/json body or
++// a text/event-stream (SSE) of JSON-RPC messages. The deprecated HTTP+SSE dual-
++// endpoint transport (2024-11-05) is not implemented; a server that offers only
++// that is reported failed, like any other unreachable server.
++//
++// Clean-room note: original Go against the open MCP/HTTP wire protocol.
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++)
++
++// httpProtocolVersion is advertised at initialize over the HTTP transport, which
++// the spec introduced in this revision.
++const httpProtocolVersion = "2025-03-26"
++
++// maxHTTPBody caps a single HTTP/SSE response read so a hostile or broken server
++// cannot exhaust memory.
++const maxHTTPBody = 8 << 20
++
++// httpClient is a synchronous Streamable HTTP MCP client. One request is in flight
++// at a time (mu), matching the stdio client's model, so replies are unambiguous.
++type httpClient struct {
++	url     string
++	headers map[string]string
++	hc      *http.Client
++
++	mu        sync.Mutex
++	seq       int64
++	sessionID string // server-assigned Mcp-Session-Id, echoed on later requests
++	closed    bool
++}
++
++// newHTTPClient performs the initialize handshake and returns a ready client.
++func newHTTPClient(ctx context.Context, url string, headers map[string]string, hc *http.Client) (*httpClient, error) {
++	c := &httpClient{url: url, headers: headers, hc: hc}
++	if err := c.initialize(ctx); err != nil {
++		return nil, err
++	}
++	return c, nil
++}
++
++func (c *httpClient) initialize(ctx context.Context) error {
++	params := map[string]any{
++		"protocolVersion": httpProtocolVersion,
++		"capabilities":    map[string]any{},
++		"clientInfo":      map[string]any{"name": "ronin", "version": "1.0.0"},
++	}
++	if err := c.call(ctx, "initialize", params, nil); err != nil {
++		return fmt.Errorf("initialize: %w", err)
++	}
++	return c.notify(ctx, "notifications/initialized", map[string]any{})
++}
++
++// ListTools returns the tools advertised by the server.
++func (c *httpClient) ListTools(ctx context.Context) ([]ToolDescriptor, error) {
++	var res listToolsResult
++	if err := c.call(ctx, "tools/list", map[string]any{}, &res); err != nil {
++		return nil, err
++	}
++	return res.Tools, nil
++}
++
++// CallTool invokes a tool and returns its concatenated text content.
++func (c *httpClient) CallTool(ctx context.Context, name string, arguments json.RawMessage) (CallResult, error) {
++	args, err := parseToolArguments(arguments)
++	if err != nil {
++		return CallResult{}, err
++	}
++	var raw toolCallResult
++	if err := c.call(ctx, "tools/call", map[string]any{"name": name, "arguments": args}, &raw); err != nil {
++		return CallResult{}, err
++	}
++	return CallResult{Text: joinTextContent(raw.Content), IsError: raw.IsError}, nil
++}
++
++// Close marks the client unusable. Idle HTTP sessions expire server-side; there is
++// no long-lived connection to tear down.
++func (c *httpClient) Close() {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.closed = true
++}
++
++func (c *httpClient) call(ctx context.Context, method string, params any, out any) error {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if c.closed {
++		return fmt.Errorf("mcp http client is closed")
++	}
++
++	c.seq++
++	id := c.seq
++	payload, err := json.Marshal(rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params})
++	if err != nil {
++		return err
++	}
++	resp, err := c.do(ctx, payload)
++	if err != nil {
++		return err
++	}
++	defer resp.Body.Close()
++	c.captureSession(resp)
++
++	if resp.StatusCode >= 400 {
++		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
++		return fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
++	}
++
++	msg, err := readRPCResponse(resp, id)
++	if err != nil {
++		return err
++	}
++	if msg.Error != nil {
++		return msg.Error
++	}
++	if out != nil && len(msg.Result) > 0 {
++		return json.Unmarshal(msg.Result, out)
++	}
++	return nil
++}
++
++func (c *httpClient) notify(ctx context.Context, method string, params any) error {
++	if c.closed {
++		return fmt.Errorf("mcp http client is closed")
++	}
++	payload, err := json.Marshal(rpcNotification{JSONRPC: "2.0", Method: method, Params: params})
++	if err != nil {
++		return err
++	}
++	resp, err := c.do(ctx, payload)
++	if err != nil {
++		return err
++	}
++	defer resp.Body.Close()
++	c.captureSession(resp)
++	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
++	if resp.StatusCode >= 400 {
++		return fmt.Errorf("http %d on %s", resp.StatusCode, method)
++	}
++	return nil
++}
++
++func (c *httpClient) do(ctx context.Context, payload []byte) (*http.Response, error) {
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(payload))
++	if err != nil {
++		return nil, err
++	}
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Accept", "application/json, text/event-stream")
++	for k, v := range c.headers {
++		req.Header.Set(k, v)
++	}
++	if c.sessionID != "" {
++		req.Header.Set("Mcp-Session-Id", c.sessionID)
++	}
++	return c.hc.Do(req)
++}
++
++func (c *httpClient) captureSession(resp *http.Response) {
++	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
++		c.sessionID = sid
++	}
++}
++
++// readRPCResponse extracts the JSON-RPC reply matching id from a Streamable HTTP
++// response, whether the server answered with a single JSON object, a JSON batch,
++// or an SSE stream of messages.
++func readRPCResponse(resp *http.Response, id int64) (*rpcMessage, error) {
++	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
++		return readSSEResponse(resp.Body, id)
++	}
++	data, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBody))
++	if err != nil {
++		return nil, err
++	}
++	data = bytes.TrimSpace(data)
++	if len(data) == 0 {
++		return nil, fmt.Errorf("empty response for id %d", id)
++	}
++	if data[0] == '[' {
++		var msgs []rpcMessage
++		if err := json.Unmarshal(data, &msgs); err != nil {
++			return nil, err
++		}
++		for i := range msgs {
++			if msgs[i].ID != nil && *msgs[i].ID == id {
++				return &msgs[i], nil
++			}
++		}
++		return nil, fmt.Errorf("no response for id %d", id)
++	}
++	var msg rpcMessage
++	if err := json.Unmarshal(data, &msg); err != nil {
++		return nil, err
++	}
++	return &msg, nil
++}
++
++// readSSEResponse scans an event stream for the JSON-RPC message whose id matches,
++// ignoring server-initiated requests and notifications on the same stream.
++func readSSEResponse(r io.Reader, id int64) (*rpcMessage, error) {
++	sc := bufio.NewScanner(r)
++	sc.Buffer(make([]byte, 0, 64*1024), maxHTTPBody)
++	var data strings.Builder
++	flush := func() *rpcMessage {
++		if data.Len() == 0 {
++			return nil
++		}
++		msg := matchRPCMessage(data.String(), id)
++		data.Reset()
++		return msg
++	}
++	for sc.Scan() {
++		line := sc.Text()
++		if line == "" {
++			if msg := flush(); msg != nil {
++				return msg, nil
++			}
++			continue
++		}
++		if chunk, ok := strings.CutPrefix(line, "data:"); ok {
++			data.WriteString(strings.TrimPrefix(chunk, " "))
++		}
++	}
++	if err := sc.Err(); err != nil {
++		return nil, err
++	}
++	if msg := flush(); msg != nil {
++		return msg, nil
++	}
++	return nil, fmt.Errorf("no response for id %d in event stream", id)
++}
++
++func matchRPCMessage(payload string, id int64) *rpcMessage {
++	var msg rpcMessage
++	if err := json.Unmarshal([]byte(payload), &msg); err != nil {
++		return nil
++	}
++	if msg.ID == nil || *msg.ID != id {
++		return nil
++	}
++	return &msg
++}
++
++// newGuardedHTTPClient builds the shared HTTP client used for every URL server.
++// Unless allowPrivate is set, egressControl rejects connections to loopback,
++// link-local and private addresses — the SSRF baseline, checked on the resolved
++// IP at dial time so a hostname that resolves inward (including via rebinding)
++// is still refused.
++func newGuardedHTTPClient(allowPrivate bool, timeout time.Duration) *http.Client {
++	dialer := &net.Dialer{
++		Timeout:   timeout,
++		KeepAlive: 30 * time.Second,
++		Control:   egressControl(allowPrivate),
++	}
++	return &http.Client{
++		// No overall client timeout: each call carries its own context deadline,
++		// and an SSE reply may stream past a short fixed limit.
++		Transport: &http.Transport{
++			DialContext:           dialer.DialContext,
++			ForceAttemptHTTP2:     true,
++			MaxIdleConns:          10,
++			IdleConnTimeout:       90 * time.Second,
++			TLSHandshakeTimeout:   timeout,
++			ExpectContinueTimeout: time.Second,
++		},
++	}
++}
++
++func egressControl(allowPrivate bool) func(network, address string, c syscall.RawConn) error {
++	if allowPrivate {
++		return nil
++	}
++	return func(_, address string, _ syscall.RawConn) error {
++		host, _, err := net.SplitHostPort(address)
++		if err != nil {
++			return fmt.Errorf("mcp egress: parse %q: %w", address, err)
++		}
++		ip := net.ParseIP(host)
++		if ip == nil {
++			return fmt.Errorf("mcp egress: %q did not resolve to an IP", address)
++		}
++		if isBlockedEgress(ip) {
++			return fmt.Errorf("mcp egress to %s blocked: private, loopback or link-local address (set MCP_ALLOW_PRIVATE_EGRESS=true to allow)", ip)
++		}
++		return nil
++	}
++}
++
++func isBlockedEgress(ip net.IP) bool {
++	return ip.IsLoopback() ||
++		ip.IsLinkLocalUnicast() ||
++		ip.IsLinkLocalMulticast() ||
++		ip.IsInterfaceLocalMulticast() ||
++		ip.IsMulticast() ||
++		ip.IsUnspecified() ||
++		ip.IsPrivate()
++}
+diff --git a/backend/pkg/mcp/http_client_test.go b/backend/pkg/mcp/http_client_test.go
+new file mode 100644
+index 0000000..b5d3c32
+--- /dev/null
++++ b/backend/pkg/mcp/http_client_test.go
+@@ -0,0 +1,163 @@
++package mcp
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++)
++
++// mcpStreamableServer is a minimal Streamable HTTP MCP server for tests. It answers
++// initialize / tools/list / tools/call, optionally replying as an SSE event stream.
++func mcpStreamableServer(sse bool) *httptest.Server {
++	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		body, _ := io.ReadAll(r.Body)
++		var req struct {
++			ID     *int64 `json:"id"`
++			Method string `json:"method"`
++		}
++		_ = json.Unmarshal(body, &req)
++		if req.ID == nil { // a notification (e.g. notifications/initialized)
++			w.WriteHeader(http.StatusAccepted)
++			return
++		}
++		var result any
++		switch req.Method {
++		case "initialize":
++			w.Header().Set("Mcp-Session-Id", "sess-1")
++			result = map[string]any{"protocolVersion": httpProtocolVersion, "capabilities": map[string]any{}}
++		case "tools/list":
++			result = map[string]any{"tools": []any{
++				map[string]any{"name": "echo", "description": "echoes input", "inputSchema": map[string]any{"type": "object"}},
++			}}
++		case "tools/call":
++			result = map[string]any{"content": []any{map[string]any{"type": "text", "text": "hello-http"}}, "isError": false}
++		default:
++			result = map[string]any{}
++		}
++		resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": *req.ID, "result": result})
++		if sse {
++			w.Header().Set("Content-Type", "text/event-stream")
++			fmt.Fprintf(w, "event: message\ndata: %s\n\n", resp)
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = w.Write(resp)
++	}))
++}
++
++func TestHTTPClient_ListAndCallTool_OverJSONAndSSE(t *testing.T) {
++	for _, sse := range []bool{false, true} {
++		name := "json"
++		if sse {
++			name = "sse"
++		}
++		t.Run(name, func(t *testing.T) {
++			srv := mcpStreamableServer(sse)
++			defer srv.Close()
++
++			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++			defer cancel()
++
++			// httptest listens on 127.0.0.1, so the guard must allow private egress here.
++			c, err := newHTTPClient(ctx, srv.URL, map[string]string{"Authorization": "Bearer t"}, newGuardedHTTPClient(true, 5*time.Second))
++			if err != nil {
++				t.Fatalf("newHTTPClient: %v", err)
++			}
++			defer c.Close()
++
++			if c.sessionID != "sess-1" {
++				t.Errorf("session id = %q, want sess-1", c.sessionID)
++			}
++			tools, err := c.ListTools(ctx)
++			if err != nil {
++				t.Fatalf("ListTools: %v", err)
++			}
++			if len(tools) != 1 || tools[0].Name != "echo" {
++				t.Fatalf("tools = %+v, want one tool named echo", tools)
++			}
++			res, err := c.CallTool(ctx, "echo", json.RawMessage(`{"x":1}`))
++			if err != nil {
++				t.Fatalf("CallTool: %v", err)
++			}
++			if res.Text != "hello-http" || res.IsError {
++				t.Errorf("result = %+v, want {hello-http false}", res)
++			}
++		})
++	}
++}
++
++func TestHTTPClient_SendsAuthHeader(t *testing.T) {
++	var gotAuth string
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if a := r.Header.Get("Authorization"); a != "" {
++			gotAuth = a
++		}
++		body, _ := io.ReadAll(r.Body)
++		var req struct {
++			ID *int64 `json:"id"`
++		}
++		_ = json.Unmarshal(body, &req)
++		if req.ID == nil {
++			w.WriteHeader(http.StatusAccepted)
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{}}`, *req.ID)
++	}))
++	defer srv.Close()
++
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	if _, err := newHTTPClient(ctx, srv.URL, map[string]string{"Authorization": "Bearer secret"}, newGuardedHTTPClient(true, 5*time.Second)); err != nil {
++		t.Fatalf("newHTTPClient: %v", err)
++	}
++	if gotAuth != "Bearer secret" {
++		t.Errorf("Authorization header = %q, want \"Bearer secret\"", gotAuth)
++	}
++}
++
++func TestEgressControl_BlocksInwardAllowsPublic(t *testing.T) {
++	ctrl := egressControl(false)
++	cases := map[string]bool{ // address -> expected blocked
++		"127.0.0.1:443":      true,
++		"10.1.2.3:443":       true,
++		"192.168.1.1:443":    true,
++		"169.254.169.254:80": true, // cloud metadata (link-local)
++		"[::1]:443":          true,
++		"8.8.8.8:443":        false,
++		"93.184.216.34:443":  false,
++	}
++	for addr, wantBlocked := range cases {
++		err := ctrl("tcp", addr, nil)
++		if wantBlocked && err == nil {
++			t.Errorf("%s: expected blocked, got allowed", addr)
++		}
++		if !wantBlocked && err != nil {
++			t.Errorf("%s: expected allowed, got %v", addr, err)
++		}
++	}
++	if egressControl(true) != nil {
++		t.Error("egressControl(true) should install no dial guard")
++	}
++}
++
++func TestGuardedHTTPClient_RefusesPrivateDial(t *testing.T) {
++	srv := mcpStreamableServer(false) // listens on 127.0.0.1
++	defer srv.Close()
++
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	_, err := newHTTPClient(ctx, srv.URL, nil, newGuardedHTTPClient(false, 5*time.Second))
++	if err == nil {
++		t.Fatal("expected egress to a 127.0.0.1 server to be blocked, got nil error")
++	}
++	if !strings.Contains(err.Error(), "blocked") {
++		t.Errorf("error = %v, want it to mention the egress block", err)
++	}
++}
+diff --git a/backend/pkg/mcp/manager.go b/backend/pkg/mcp/manager.go
+index 3b1a394..eb20f67 100644
+--- a/backend/pkg/mcp/manager.go
++++ b/backend/pkg/mcp/manager.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"fmt"
++	"net/http"
+ 	"os"
+ 	"path/filepath"
+ 	"sort"
+@@ -14,17 +15,27 @@ import (
+ 	"github.com/sirupsen/logrus"
+ )
+ 
+-// ServerConfig is one entry of the mcp.json-shaped configuration. Command marks a
+-// stdio server; URL is reserved for the future HTTP/SSE transport and a URL-only
+-// entry is skipped by this stdio-first cut.
++// ServerConfig is one entry of the mcp.json-shaped configuration. Transport is
++// inferred: Command marks a stdio server (a subprocess); URL marks a Streamable
++// HTTP server, with Headers (e.g. Authorization) sent on every request. Exactly
++// one of Command or URL is expected; an entry with neither is reported unsupported.
+ type ServerConfig struct {
+ 	Command  string            `json:"command"`
+ 	Args     []string          `json:"args"`
+ 	Env      map[string]string `json:"env"`
+ 	URL      string            `json:"url"`
++	Headers  map[string]string `json:"headers"`
+ 	Disabled bool              `json:"disabled"`
+ }
+ 
++// session is the transport-agnostic MCP client the manager holds: the stdio
++// *Client and the Streamable HTTP *httpClient both satisfy it.
++type session interface {
++	ListTools(ctx context.Context) ([]ToolDescriptor, error)
++	CallTool(ctx context.Context, name string, arguments json.RawMessage) (CallResult, error)
++	Close()
++}
++
+ type serversFile struct {
+ 	MCPServers map[string]ServerConfig `json:"mcpServers"`
+ }
+@@ -53,6 +64,7 @@ type ServerView struct {
+ 	Args     []string
+ 	Env      map[string]string
+ 	URL      string
++	Headers  map[string]string
+ 	Disabled bool
+ 	Status   string
+ 	Error    string
+@@ -62,11 +74,12 @@ type ServerView struct {
+ // Params are the primitives the tools layer passes in; keeping them primitive
+ // avoids importing pkg/config here and the dependency cycle that would create.
+ type Params struct {
+-	Enabled    bool
+-	Inline     string // inline JSON seed, same shape as the config file
+-	ConfigPath string // read-only legacy config file (optional)
+-	StorePath  string // writable CRUD store; empty means in-memory only (tests)
+-	Timeout    time.Duration
++	Enabled            bool
++	Inline             string // inline JSON seed, same shape as the config file
++	ConfigPath         string // read-only legacy config file (optional)
++	StorePath          string // writable CRUD store; empty means in-memory only (tests)
++	Timeout            time.Duration
++	AllowPrivateEgress bool // allow HTTP transports to reach private/loopback addresses
+ }
+ 
+ // Manager owns the live stdio clients and the aggregated tool catalog. One is
+@@ -77,9 +90,10 @@ type Manager struct {
+ 	enabled   bool
+ 	storePath string
+ 	timeout   time.Duration
++	httpDoer  *http.Client // shared, egress-guarded client for URL transports
+ 
+ 	servers map[string]ServerConfig // desired configuration (source of truth)
+-	clients map[string]*Client      // live connections, keyed by server name
++	clients map[string]session      // live connections, keyed by server name
+ 	tools   []Tool                  // aggregated catalog across connected servers
+ 	status  map[string]serverStatus // last reconcile result per server
+ }
+@@ -109,7 +123,7 @@ func newManager(ctx context.Context, p Params) *Manager {
+ 		storePath: p.StorePath,
+ 		timeout:   p.Timeout,
+ 		servers:   map[string]ServerConfig{},
+-		clients:   map[string]*Client{},
++		clients:   map[string]session{},
+ 		status:    map[string]serverStatus{},
+ 	}
+ 	if m.timeout <= 0 {
+@@ -118,6 +132,7 @@ func newManager(ctx context.Context, p Params) *Manager {
+ 	if !p.Enabled {
+ 		return m
+ 	}
++	m.httpDoer = newGuardedHTTPClient(p.AllowPrivateEgress, m.timeout)
+ 
+ 	servers, err := m.loadInitial(p.Inline, p.ConfigPath)
+ 	if err != nil {
+@@ -157,9 +172,10 @@ func (m *Manager) loadInitial(inline, configPath string) (map[string]ServerConfi
+ 	return seed, nil
+ }
+ 
+-// reconcileLocked closes every live client and reconnects each enabled stdio
+-// server from m.servers, rebuilding the aggregated catalog and per-server status.
+-// The caller must hold m.mu for writing.
++// reconcileLocked closes every live client and reconnects each enabled server
++// from m.servers, rebuilding the aggregated catalog and per-server status. The
++// transport is chosen per entry: URL -> Streamable HTTP, Command -> stdio, and an
++// entry with neither is reported unsupported. The caller must hold m.mu for writing.
+ func (m *Manager) reconcileLocked(ctx context.Context) {
+ 	for name, c := range m.clients {
+ 		c.Close()
+@@ -173,10 +189,7 @@ func (m *Manager) reconcileLocked(ctx context.Context) {
+ 		switch {
+ 		case sc.Disabled:
+ 			m.status[name] = serverStatus{state: StatusDisabled}
+-		case sc.Command == "":
+-			if sc.URL != "" {
+-				logrus.WithContext(ctx).Warnf("mcp: server %q uses url transport, not supported in this build; skipped", name)
+-			}
++		case sc.URL == "" && sc.Command == "":
+ 			m.status[name] = serverStatus{state: StatusUnsupported}
+ 		default:
+ 			if tools, err := m.connectLocked(ctx, name, sc); err != nil {
+@@ -190,12 +203,21 @@ func (m *Manager) reconcileLocked(ctx context.Context) {
+ 	}
+ }
+ 
+-// connectLocked starts one server and records its client. The caller holds m.mu.
++// connectLocked opens one server over its inferred transport, lists its tools, and
++// records the live session. The caller holds m.mu.
+ func (m *Manager) connectLocked(ctx context.Context, name string, sc ServerConfig) ([]Tool, error) {
+ 	initCtx, cancel := context.WithTimeout(ctx, m.timeout)
+ 	defer cancel()
+ 
+-	client, err := NewClient(initCtx, sc.Command, sc.Args, flattenEnv(sc.Env))
++	var (
++		client session
++		err    error
++	)
++	if sc.URL != "" {
++		client, err = newHTTPClient(initCtx, sc.URL, sc.Headers, m.httpDoer)
++	} else {
++		client, err = NewClient(initCtx, sc.Command, sc.Args, flattenEnv(sc.Env))
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -262,6 +284,7 @@ func (m *Manager) List() []ServerView {
+ 			Args:     sc.Args,
+ 			Env:      sc.Env,
+ 			URL:      sc.URL,
++			Headers:  sc.Headers,
+ 			Disabled: sc.Disabled,
+ 			Status:   state,
+ 			Error:    st.err,
+diff --git a/backend/pkg/tools/mcp.go b/backend/pkg/tools/mcp.go
+index ea42ae0..32820f4 100644
+--- a/backend/pkg/tools/mcp.go
++++ b/backend/pkg/tools/mcp.go
+@@ -38,11 +38,12 @@ func buildMCPTools(ctx context.Context, cfg *config.Config) *mcpTools {
+ 	}
+ 
+ 	mgr := mcp.Global(ctx, mcp.Params{
+-		Enabled:    cfg.MCPEnabled,
+-		Inline:     cfg.MCPServers,
+-		ConfigPath: cfg.MCPServersConfigPath,
+-		StorePath:  cfg.MCPStorePath(),
+-		Timeout:    cfg.MCPCallTimeoutDuration(),
++		Enabled:            cfg.MCPEnabled,
++		Inline:             cfg.MCPServers,
++		ConfigPath:         cfg.MCPServersConfigPath,
++		StorePath:          cfg.MCPStorePath(),
++		Timeout:            cfg.MCPCallTimeoutDuration(),
++		AllowPrivateEgress: cfg.MCPAllowPrivateEgress,
+ 	})
+ 
+ 	for _, tool := range mgr.Tools() {
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 1464e12..da5b3b8 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -139,6 +139,7 @@ services:
+       - MCP_SERVERS=${MCP_SERVERS:-}
+       - MCP_SERVERS_CONFIG_PATH=${MCP_SERVERS_CONFIG_PATH:-}
+       - MCP_CALL_TIMEOUT=${MCP_CALL_TIMEOUT:-}
++      - MCP_ALLOW_PRIVATE_EGRESS=${MCP_ALLOW_PRIVATE_EGRESS:-}
+       - PROXY_URL=${PROXY_URL:-}
+       - EXTERNAL_SSL_CA_PATH=${EXTERNAL_SSL_CA_PATH:-}
+       - EXTERNAL_SSL_INSECURE=${EXTERNAL_SSL_INSECURE:-}
+diff --git a/frontend/graphql-schema.graphql b/frontend/graphql-schema.graphql
+index 3309362..53f07d6 100644
+--- a/frontend/graphql-schema.graphql
++++ b/frontend/graphql-schema.graphql
+@@ -1476,6 +1476,9 @@ fragment mcpServerFragment on MCPServer {
+         ...mcpEnvVarFragment
+     }
+     url
++    headers {
++        ...mcpEnvVarFragment
++    }
+     disabled
+     status
+     error
+diff --git a/frontend/src/graphql/types.ts b/frontend/src/graphql/types.ts
+index f77c827..5dde03e 100644
+--- a/frontend/src/graphql/types.ts
++++ b/frontend/src/graphql/types.ts
+@@ -132,9 +132,10 @@ export type McpEnvVarInput = {
+ 
+ export type McpServerInput = {
+     args?: Array<string> | null | undefined;
+-    command: string;
++    command?: string | null | undefined;
+     disabled?: boolean | null | undefined;
+     env?: Array<McpEnvVarInput> | null | undefined;
++    headers?: Array<McpEnvVarInput> | null | undefined;
+     name: string;
+     url?: string | null | undefined;
+ };
+@@ -1481,6 +1482,7 @@ export type McpServerFragmentFragment = {
+     status: McpServerStatus;
+     error: string;
+     env: Array<McpEnvVarFragmentFragment>;
++    headers: Array<McpEnvVarFragmentFragment>;
+     tools: Array<McpToolFragmentFragment>;
+ };
+ 
+@@ -3551,6 +3553,16 @@ export const McpServerFragmentFragmentDoc = {
+                         },
+                     },
+                     { kind: 'Field', name: { kind: 'Name', value: 'url' } },
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'headers' },
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [
++                                { kind: 'FragmentSpread', name: { kind: 'Name', value: 'mcpEnvVarFragment' } },
++                            ],
++                        },
++                    },
+                     { kind: 'Field', name: { kind: 'Name', value: 'disabled' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'status' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'error' } },
+@@ -13024,6 +13036,16 @@ export const McpServersDocument = {
+                         },
+                     },
+                     { kind: 'Field', name: { kind: 'Name', value: 'url' } },
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'headers' },
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [
++                                { kind: 'FragmentSpread', name: { kind: 'Name', value: 'mcpEnvVarFragment' } },
++                            ],
++                        },
++                    },
+                     { kind: 'Field', name: { kind: 'Name', value: 'disabled' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'status' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'error' } },
+@@ -13125,6 +13147,16 @@ export const CreateMcpServerDocument = {
+                         },
+                     },
+                     { kind: 'Field', name: { kind: 'Name', value: 'url' } },
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'headers' },
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [
++                                { kind: 'FragmentSpread', name: { kind: 'Name', value: 'mcpEnvVarFragment' } },
++                            ],
++                        },
++                    },
+                     { kind: 'Field', name: { kind: 'Name', value: 'disabled' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'status' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'error' } },
+@@ -13236,6 +13268,16 @@ export const UpdateMcpServerDocument = {
+                         },
+                     },
+                     { kind: 'Field', name: { kind: 'Name', value: 'url' } },
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'headers' },
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [
++                                { kind: 'FragmentSpread', name: { kind: 'Name', value: 'mcpEnvVarFragment' } },
++                            ],
++                        },
++                    },
+                     { kind: 'Field', name: { kind: 'Name', value: 'disabled' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'status' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'error' } },
+diff --git a/frontend/src/pages/settings/settings-mcp.tsx b/frontend/src/pages/settings/settings-mcp.tsx
+index 82ad144..a7f0f88 100644
+--- a/frontend/src/pages/settings/settings-mcp.tsx
++++ b/frontend/src/pages/settings/settings-mcp.tsx
+@@ -42,12 +42,27 @@ interface FormState {
+     command: string;
+     disabled: boolean;
+     env: EnvRow[];
++    headers: EnvRow[];
+     name: string;
++    transport: Transport;
++    url: string;
+ }
+ 
+ type MCPServer = McpServerFragmentFragment;
+ 
+-const emptyForm: FormState = { argsText: '', command: '', disabled: false, env: [], name: '' };
++type PairField = 'env' | 'headers';
++type Transport = 'http' | 'stdio';
++
++const emptyForm: FormState = {
++    argsText: '',
++    command: '',
++    disabled: false,
++    env: [],
++    headers: [],
++    name: '',
++    transport: 'stdio',
++    url: '',
++};
+ 
+ const statusVariant: Record<McpServerStatus, 'green' | 'orange' | 'outline' | 'red'> = {
+     [McpServerStatus.Connected]: 'green',
+@@ -56,6 +71,17 @@ const statusVariant: Record<McpServerStatus, 'green' | 'orange' | 'outline' | 'r
+     [McpServerStatus.Unsupported]: 'orange',
+ };
+ 
++interface PairEditorProps {
++    addLabel: string;
++    keyPlaceholder: string;
++    label: string;
++    onAdd: () => void;
++    onChange: (index: number, patch: Partial<EnvRow>) => void;
++    onRemove: (index: number) => void;
++    rows: EnvRow[];
++    valuePlaceholder: string;
++}
++
+ export default function SettingsMCP() {
+     const { data, error, loading, refetch } = useQuery(McpServersDocument);
+     const [createServer] = useMutation(CreateMcpServerDocument);
+@@ -91,7 +117,13 @@ export default function SettingsMCP() {
+             return;
+         }
+ 
+-        if (!input.command) {
++        if (form.transport === 'http') {
++            if (!input.url) {
++                toast.error('An HTTP MCP server needs a URL.');
++
++                return;
++            }
++        } else if (!input.command) {
+             toast.error('A stdio command is required.');
+ 
+             return;
+@@ -133,13 +165,21 @@ export default function SettingsMCP() {
+         }
+     }, [deleteServer, pendingDelete, refetch]);
+ 
+-    const updateEnvRow = useCallback((index: number, patch: Partial<EnvRow>) => {
++    const addPairRow = useCallback((field: PairField) => {
++        setForm((prev) => ({ ...prev, [field]: [...prev[field], { key: '', value: '' }] }));
++    }, []);
++
++    const updatePairRow = useCallback((field: PairField, index: number, patch: Partial<EnvRow>) => {
+         setForm((prev) => ({
+             ...prev,
+-            env: prev.env.map((row, i) => (i === index ? { ...row, ...patch } : row)),
++            [field]: prev[field].map((row, i) => (i === index ? { ...row, ...patch } : row)),
+         }));
+     }, []);
+ 
++    const removePairRow = useCallback((field: PairField, index: number) => {
++        setForm((prev) => ({ ...prev, [field]: prev[field].filter((_, i) => i !== index) }));
++    }, []);
++
+     return (
+         <>
+             <AppHeader>
+@@ -173,8 +213,8 @@ export default function SettingsMCP() {
+                             </EmptyMedia>
+                             <EmptyTitle>No MCP servers</EmptyTitle>
+                             <EmptyDescription>
+-                                Add a Model Context Protocol server to give the agents its tools. Servers run as
+-                                backend subprocesses over stdio.
++                                Add a Model Context Protocol server to give the agents its tools. Servers connect over
++                                stdio (a backend subprocess) or HTTP (a remote URL).
+                             </EmptyDescription>
+                         </EmptyHeader>
+                         <EmptyContent>
+@@ -194,7 +234,7 @@ export default function SettingsMCP() {
+                                         <Badge variant={statusVariant[server.status]}>{server.status}</Badge>
+                                     </div>
+                                     <CardDescription className="truncate font-mono text-xs">
+-                                        {[server.command, ...server.args].join(' ') || server.url || '—'}
++                                        {server.url || [server.command, ...server.args].join(' ') || '—'}
+                                     </CardDescription>
+                                 </CardHeader>
+                                 <CardContent className="space-y-3">
+@@ -251,7 +291,7 @@ export default function SettingsMCP() {
+                     <DialogHeader>
+                         <DialogTitle>{editingName ? 'Edit MCP server' : 'Add MCP server'}</DialogTitle>
+                         <DialogDescription>
+-                            Configure a stdio MCP server. The command runs as a backend subprocess; its tools become
++                            Configure a stdio (backend subprocess) or HTTP (remote URL) MCP server. Its tools become
+                             available to the agents.
+                         </DialogDescription>
+                     </DialogHeader>
+@@ -267,66 +307,83 @@ export default function SettingsMCP() {
+                             />
+                         </div>
+                         <div className="space-y-2">
+-                            <Label htmlFor="mcp-command">Command</Label>
+-                            <Input
+-                                id="mcp-command"
+-                                onChange={(e) => setForm((prev) => ({ ...prev, command: e.target.value }))}
+-                                placeholder="npx"
+-                                value={form.command}
+-                            />
+-                        </div>
+-                        <div className="space-y-2">
+-                            <Label htmlFor="mcp-args">Arguments (one per line)</Label>
+-                            <Textarea
+-                                id="mcp-args"
+-                                onChange={(e) => setForm((prev) => ({ ...prev, argsText: e.target.value }))}
+-                                placeholder={'-y\n@modelcontextprotocol/server-filesystem\n/opt/pentagi/data'}
+-                                rows={4}
+-                                value={form.argsText}
+-                            />
+-                        </div>
+-                        <div className="space-y-2">
+-                            <div className="flex items-center justify-between">
+-                                <Label>Environment variables</Label>
++                            <Label>Transport</Label>
++                            <div className="flex gap-2">
++                                <Button
++                                    onClick={() => setForm((prev) => ({ ...prev, transport: 'stdio' }))}
++                                    size="sm"
++                                    type="button"
++                                    variant={form.transport === 'stdio' ? 'default' : 'outline'}
++                                >
++                                    Stdio (subprocess)
++                                </Button>
+                                 <Button
+-                                    onClick={() => setForm((prev) => ({ ...prev, env: [...prev.env, { key: '', value: '' }] }))}
++                                    onClick={() => setForm((prev) => ({ ...prev, transport: 'http' }))}
+                                     size="sm"
+                                     type="button"
+-                                    variant="outline"
++                                    variant={form.transport === 'http' ? 'default' : 'outline'}
+                                 >
+-                                    <Plus />
+-                                    Add
++                                    HTTP (remote URL)
+                                 </Button>
+                             </div>
+-                            {form.env.map((row, index) => (
+-                                 
+-                                <div className="flex gap-2" key={index}>
++                        </div>
++
++                        {form.transport === 'stdio' ? (
++                            <>
++                                <div className="space-y-2">
++                                    <Label htmlFor="mcp-command">Command</Label>
+                                     <Input
+-                                        onChange={(e) => updateEnvRow(index, { key: e.target.value })}
+-                                        placeholder="KEY"
+-                                        value={row.key}
++                                        id="mcp-command"
++                                        onChange={(e) => setForm((prev) => ({ ...prev, command: e.target.value }))}
++                                        placeholder="npx"
++                                        value={form.command}
+                                     />
++                                </div>
++                                <div className="space-y-2">
++                                    <Label htmlFor="mcp-args">Arguments (one per line)</Label>
++                                    <Textarea
++                                        id="mcp-args"
++                                        onChange={(e) => setForm((prev) => ({ ...prev, argsText: e.target.value }))}
++                                        placeholder={'-y\n@modelcontextprotocol/server-filesystem\n/opt/pentagi/data'}
++                                        rows={4}
++                                        value={form.argsText}
++                                    />
++                                </div>
++                                <PairEditor
++                                    addLabel="Add"
++                                    keyPlaceholder="KEY"
++                                    label="Environment variables"
++                                    onAdd={() => addPairRow('env')}
++                                    onChange={(index, patch) => updatePairRow('env', index, patch)}
++                                    onRemove={(index) => removePairRow('env', index)}
++                                    rows={form.env}
++                                    valuePlaceholder="value"
++                                />
++                            </>
++                        ) : (
++                            <>
++                                <div className="space-y-2">
++                                    <Label htmlFor="mcp-url">Server URL</Label>
+                                     <Input
+-                                        onChange={(e) => updateEnvRow(index, { value: e.target.value })}
+-                                        placeholder="value"
+-                                        value={row.value}
++                                        id="mcp-url"
++                                        onChange={(e) => setForm((prev) => ({ ...prev, url: e.target.value }))}
++                                        placeholder="https://mcp.example.com/mcp"
++                                        value={form.url}
+                                     />
+-                                    <Button
+-                                        onClick={() =>
+-                                            setForm((prev) => ({
+-                                                ...prev,
+-                                                env: prev.env.filter((_, i) => i !== index),
+-                                            }))
+-                                        }
+-                                        size="icon"
+-                                        type="button"
+-                                        variant="ghost"
+-                                    >
+-                                        <X />
+-                                    </Button>
+                                 </div>
+-                            ))}
+-                        </div>
++                                <PairEditor
++                                    addLabel="Add"
++                                    keyPlaceholder="Header"
++                                    label="Headers"
++                                    onAdd={() => addPairRow('headers')}
++                                    onChange={(index, patch) => updatePairRow('headers', index, patch)}
++                                    onRemove={(index) => removePairRow('headers', index)}
++                                    rows={form.headers}
++                                    valuePlaceholder="Bearer …"
++                                />
++                            </>
++                        )}
++
+                         <div className="flex items-center justify-between">
+                             <Label htmlFor="mcp-disabled">Disabled</Label>
+                             <Switch
+@@ -369,21 +426,63 @@ export default function SettingsMCP() {
+ }
+ 
+ function formToInput(form: FormState): McpServerInput {
++    const base = { disabled: form.disabled, name: form.name.trim() };
++
++    if (form.transport === 'http') {
++        return { ...base, headers: pairsToInput(form.headers), url: form.url.trim() };
++    }
++
+     const args = form.argsText
+         .split('\n')
+         .map((line) => line.trim())
+         .filter((line) => line.length > 0);
+-    const env = form.env
+-        .map((row) => ({ key: row.key.trim(), value: row.value }))
+-        .filter((row) => row.key.length > 0);
+ 
+-    return {
+-        args,
+-        command: form.command.trim(),
+-        disabled: form.disabled,
+-        env,
+-        name: form.name.trim(),
+-    };
++    return { ...base, args, command: form.command.trim(), env: pairsToInput(form.env) };
++}
++
++function PairEditor({ addLabel, keyPlaceholder, label, onAdd, onChange, onRemove, rows, valuePlaceholder }: PairEditorProps) {
++    return (
++        <div className="space-y-2">
++            <div className="flex items-center justify-between">
++                <Label>{label}</Label>
++                <Button
++                    onClick={onAdd}
++                    size="sm"
++                    type="button"
++                    variant="outline"
++                >
++                    <Plus />
++                    {addLabel}
++                </Button>
++            </div>
++            {rows.map((row, index) => (
++                <div className="flex gap-2" key={index}>
++                    <Input
++                        onChange={(e) => onChange(index, { key: e.target.value })}
++                        placeholder={keyPlaceholder}
++                        value={row.key}
++                    />
++                    <Input
++                        onChange={(e) => onChange(index, { value: e.target.value })}
++                        placeholder={valuePlaceholder}
++                        value={row.value}
++                    />
++                    <Button
++                        onClick={() => onRemove(index)}
++                        size="icon"
++                        type="button"
++                        variant="ghost"
++                    >
++                        <X />
++                    </Button>
++                </div>
++            ))}
++        </div>
++    );
++}
++
++function pairsToInput(rows: EnvRow[]): EnvRow[] {
++    return rows.map((row) => ({ key: row.key.trim(), value: row.value })).filter((row) => row.key.length > 0);
+ }
+ 
+ function serverToForm(server: MCPServer): FormState {
+@@ -392,6 +491,9 @@ function serverToForm(server: MCPServer): FormState {
+         command: server.command,
+         disabled: server.disabled,
+         env: server.env.map((e) => ({ key: e.key, value: e.value })),
++        headers: server.headers.map((h) => ({ key: h.key, value: h.value })),
+         name: server.name,
++        transport: server.url ? 'http' : 'stdio',
++        url: server.url,
+     };
+ }

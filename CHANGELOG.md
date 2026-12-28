@@ -20,6 +20,42 @@ moves and patch/client changes so any shipped image is traceable.
   - `.gitignore`: ignore the private RE intake ledger (`docs/rea-intake/`,
     `*.intake.local.md`) and editor `*.bak` backups.
 
+## [0.5.0] - 2026-12-28
+### Added
+- MCP HTTP transport: agents can now consume **remote (URL-based) MCP servers**,
+  not just stdio subprocesses (core/patches/0005-mcp-http-transport.patch). An
+  operator adds a server with a `url` (and optional `headers`) instead of a
+  `command`; Ronin connects over **Streamable HTTP** (MCP spec revision
+  2025-03-26), runs the same initialize → tools/list handshake, and exposes the
+  remote tools identically (`mcp__<server>__<tool>`, same logging/tracing). This
+  completes the transport half of MCP that the stdio-first cut (0003/0004) left as
+  a follow-up. **Why:** remote MCP servers need no runtime baked into the image
+  and are how most hosted MCP integrations are delivered.
+  - Transport abstraction: the manager now holds a transport-agnostic `session`,
+    satisfied by both the stdio `*Client` and a new Streamable HTTP client
+    (`pkg/mcp/http_client.go`). Transport is inferred per entry — `command` →
+    stdio, `url` → http — and the GraphQL layer validates exactly one is set.
+  - **SSRF baseline** (decided over a configurable allowlist): the HTTP transport
+    refuses connections whose resolved IP is loopback, link-local or private,
+    checked at dial time so a hostname that resolves inward — including via DNS
+    rebinding — is still rejected. Override with `MCP_ALLOW_PRIVATE_EGRESS=true`
+    to reach an MCP server on the host or a trusted LAN. The manager management
+    ops stay admin-only (`settings.admin`), MCP stays off by default.
+  - Legacy HTTP+SSE transport (spec 2024-11-05) is intentionally not implemented;
+    a server offering only that is reported `failed` like any unreachable server.
+  - Frontend: the **Settings → MCP Servers** Add/Edit dialog gains an explicit
+    stdio|HTTP transport selector; HTTP servers take a URL and header key/value
+    rows (mirroring the stdio env editor). `unsupported` now means an entry with
+    neither a command nor a url.
+  - No Dockerfile change (HTTP needs no baked runtime) and no DB migration (the
+    file-based store carries `url` and now `headers`). Store stays at goose ==
+    the pin. New env var mirrored in `.env.example` and `docker-compose.yml`.
+  - Clean-room reimplementation written against the open MCP/HTTP wire protocol;
+    behavior reference was CAI's `MCPServerStreamableHttp`. No third-party source
+    vendored. Tests: hermetic Streamable HTTP round-trip over both JSON and SSE
+    responses, auth-header passthrough, and the egress guard (blocks private,
+    allows public, honors the override).
+
 ## [0.4.0] - 2026-12-28
 ### Added
 - MCP server management UI: a dedicated **Settings → MCP Servers** page with full
