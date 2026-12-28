@@ -1,0 +1,658 @@
+diff --git a/.env.example b/.env.example
+index 600a068..ce23d03 100644
+--- a/.env.example
++++ b/.env.example
+@@ -227,6 +227,12 @@ MCP_SERVERS_CONFIG_PATH=
+ MCP_CALL_TIMEOUT=
+ MCP_ALLOW_PRIVATE_EGRESS=
+ 
++## http_request tool — the pentester agent's raw-HTTP primitive for web-app testing.
++## It rides the same SSRF egress baseline as the HTTP MCP transport: reaching a private,
++## loopback or link-local address is refused unless HTTP_REQUEST_ALLOW_PRIVATE_EGRESS=true.
++## Set it only for engagements whose targets are internal or in a lab network.
++HTTP_REQUEST_ALLOW_PRIVATE_EGRESS=
++
+ ## Agent guardrails — optional safety layer on the external tool boundary (MCP, web/search).
+ ## OFF by default. When on, screens untrusted tool results for prompt-injection markers and
+ ## outbound tool arguments for the platform's own secrets. GUARDRAILS_ACTION is "warn"
+diff --git a/backend/pkg/config/config.go b/backend/pkg/config/config.go
+index 260f180..bc3fc7e 100644
+--- a/backend/pkg/config/config.go
++++ b/backend/pkg/config/config.go
+@@ -354,6 +354,12 @@ type Config struct {
+ 	MCPCallTimeout        int    `env:"MCP_CALL_TIMEOUT" envDefault:"60"`
+ 	MCPAllowPrivateEgress bool   `env:"MCP_ALLOW_PRIVATE_EGRESS" envDefault:"false"`
+ 
++	// HTTPRequestAllowPrivateEgress lets the http_request pentester tool reach a
++	// private, loopback or link-local address. Off by default (the shared SSRF
++	// egress baseline); turn it on for engagements whose targets are internal or
++	// in a lab network.
++	HTTPRequestAllowPrivateEgress bool `env:"HTTP_REQUEST_ALLOW_PRIVATE_EGRESS" envDefault:"false"`
++
+ 	// === Agent guardrails ===
+ 	// Off by default. When on, an optional safety layer screens the external tool
+ 	// boundary: untrusted results from external tools (MCP, web/search) for
+diff --git a/backend/pkg/config/config_test.go b/backend/pkg/config/config_test.go
+index 41e7596..7a92d99 100644
+--- a/backend/pkg/config/config_test.go
++++ b/backend/pkg/config/config_test.go
+@@ -169,6 +169,7 @@ func clearConfigEnv(t *testing.T) {
+ 		"MAX_GENERAL_AGENT_TOOL_CALLS", "MAX_LIMITED_AGENT_TOOL_CALLS", "AGENT_COST_LIMIT_USD",
+ 		"AGENT_PLANNING_STEP_ENABLED",
+ 		"MCP_ENABLED", "MCP_SERVERS", "MCP_SERVERS_CONFIG_PATH", "MCP_CALL_TIMEOUT", "MCP_ALLOW_PRIVATE_EGRESS",
++		"HTTP_REQUEST_ALLOW_PRIVATE_EGRESS",
+ 		"GUARDRAILS_ENABLED", "GUARDRAILS_ACTION",
+ 	}
+ 	for _, v := range envVars {
+diff --git a/backend/pkg/mcp/http_client.go b/backend/pkg/mcp/http_client.go
+index 3aa5fc4..f4c959c 100644
+--- a/backend/pkg/mcp/http_client.go
++++ b/backend/pkg/mcp/http_client.go
+@@ -256,6 +256,15 @@ func matchRPCMessage(payload string, id int64) *rpcMessage {
+ 	return &msg
+ }
+ 
++// NewEgressGuardedClient exposes newGuardedHTTPClient so a built-in tool that
++// reaches arbitrary operator-chosen hosts (the http_request tool) rides the same
++// SSRF egress boundary as the HTTP MCP transport instead of a parallel copy.
++// Each caller documents its own private-egress opt-in flag; the dial-time error
++// stays flag-neutral.
++func NewEgressGuardedClient(allowPrivate bool, timeout time.Duration) *http.Client {
++	return newGuardedHTTPClient(allowPrivate, timeout)
++}
++
+ // newGuardedHTTPClient builds the shared HTTP client used for every URL server.
+ // Unless allowPrivate is set, egressControl rejects connections to loopback,
+ // link-local and private addresses — the SSRF baseline, checked on the resolved
+@@ -295,7 +304,7 @@ func egressControl(allowPrivate bool) func(network, address string, c syscall.Ra
+ 			return fmt.Errorf("mcp egress: %q did not resolve to an IP", address)
+ 		}
+ 		if isBlockedEgress(ip) {
+-			return fmt.Errorf("mcp egress to %s blocked: private, loopback or link-local address (set MCP_ALLOW_PRIVATE_EGRESS=true to allow)", ip)
++			return fmt.Errorf("egress to %s blocked: private, loopback or link-local address; enable private egress to allow", ip)
+ 		}
+ 		return nil
+ 	}
+diff --git a/backend/pkg/templates/prompts/pentester.tmpl b/backend/pkg/templates/prompts/pentester.tmpl
+index de92896..f836f60 100644
+--- a/backend/pkg/templates/prompts/pentester.tmpl
++++ b/backend/pkg/templates/prompts/pentester.tmpl
+@@ -24,7 +24,7 @@ You operate on two parallel channels. The channel of each tool argument is fixed
+    - delegation `question` fields you send to `{{.CoderToolName}}`, `{{.MaintenanceToolName}}`, `{{.MemoristToolName}}`, `{{.SearchToolName}}`, and the `question`/`code`/`output` you send with `{{.AdviceToolName}}` to the mentor
+    - external search queries: `{{.WebSearchToolName}}.query` (use `mode=exploit` to find exploits/PoCs){{if .GraphitiEnabled}}, `{{.GraphitiSearchToolName}}.query`{{end}}, `{{.SearchGuideToolName}}.questions`
+    - vector-store payloads you write with `{{.StoreGuideToolName}}` (`guide`, `question`)
+-   - runtime payloads inside the Docker container: `{{.TerminalToolName}}` `input`/`cwd`, `{{.FileToolName}}` `path`/`content`, browser `url`
++   - runtime payloads inside the Docker container: `{{.TerminalToolName}}` `input`/`cwd`, `{{.FileToolName}}` `path`/`content`, browser `url`, `http_request` `url`/`headers`/`body`
+    - the `result` field of your closing `{{.HackResultToolName}}` call — the full pentest write-up consumed by the calling agent for further reasoning
+ 
+ Incoming entries are the detailed `result` payloads your peers return to you (typically in English from coder, searcher, memorist).
+diff --git a/backend/pkg/tools/args.go b/backend/pkg/tools/args.go
+index b2e169f..29f7eff 100644
+--- a/backend/pkg/tools/args.go
++++ b/backend/pkg/tools/args.go
+@@ -59,6 +59,20 @@ const (
+ 	Links    BrowserAction = "links"
+ )
+ 
++type HTTPHeader struct {
++	Name  string `json:"name" jsonschema:"required" jsonschema_description:"Header name, e.g. Authorization or Content-Type"`
++	Value string `json:"value" jsonschema:"required" jsonschema_description:"Header value"`
++}
++
++type HTTPRequest struct {
++	Method          String       `json:"method" jsonschema:"required,type=string,enum=GET,enum=POST,enum=PUT,enum=PATCH,enum=DELETE,enum=HEAD,enum=OPTIONS" jsonschema_description:"HTTP method to send."`
++	Url             string       `json:"url" jsonschema:"required" jsonschema_description:"Absolute target URL including scheme (http or https), host, path and query string."`
++	Headers         []HTTPHeader `json:"headers,omitempty" jsonschema_description:"Optional request headers. Cookies set by earlier responses in this flow are replayed automatically (stateful session); set a Cookie header here only to override them. Set an appropriate Content-Type yourself when sending a body."`
++	Body            string       `json:"body,omitempty" jsonschema_description:"Optional raw request body sent verbatim — form data, JSON, XML, or a crafted payload for testing."`
++	FollowRedirects Bool         `json:"follow_redirects,omitempty" jsonschema:"type=boolean" jsonschema_description:"When false (default), a 3xx response is returned unfollowed so you can inspect its status and Location header — the repeater behaviour needed to test redirects, auth flows and open-redirects. Set true to follow redirects to the final response."`
++	Message         string       `json:"message" jsonschema:"required,title=HTTP request message" jsonschema_description:"Engagement-log entry — a 1-2 short sentence running commentary describing the request you are sending and what you are testing. Written in the engagement language declared by your system prompt."`
++}
++
+ type Browser struct {
+ 	Url     string        `json:"url" jsonschema:"required" jsonschema_description:"URL to open in the browser"`
+ 	Action  BrowserAction `json:"action" jsonschema:"required,type=string,enum=markdown,enum=html,enum=links" jsonschema_description:"Action to perform in the browser. 'markdown' - Returns the content of the page in markdown format. 'html' - Returns the content of the page in html format. 'links' - Get the list of all URLs on the page to be used in later calls (e.g., open search results after the initial search lookup)."`
+diff --git a/backend/pkg/tools/http_request.go b/backend/pkg/tools/http_request.go
+new file mode 100644
+index 0000000..f4c6a39
+--- /dev/null
++++ b/backend/pkg/tools/http_request.go
+@@ -0,0 +1,183 @@
++package tools
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"sort"
++	"strings"
++	"time"
++
++	"pentagi/pkg/mcp"
++
++	"github.com/sirupsen/logrus"
++)
++
++const (
++	httpRequestTimeout = 60 * time.Second
++
++	// httpRequestMaxBodyBytes caps the response body returned to the agent. The
++	// tool is off the summariser allow-list so its result is handed over verbatim;
++	// the cap is what stops a large body from overflowing the context and the log.
++	httpRequestMaxBodyBytes = 64 * 1024
++)
++
++var httpRequestAllowedMethods = map[string]struct{}{
++	http.MethodGet: {}, http.MethodPost: {}, http.MethodPut: {}, http.MethodPatch: {},
++	http.MethodDelete: {}, http.MethodHead: {}, http.MethodOptions: {},
++}
++
++// httpRequestTool sends one raw HTTP request per call. The cookie jar is owned by
++// the flow and shared across calls, so a login on one call authenticates the next.
++type httpRequestTool struct {
++	flowID       int64
++	taskID       *int64
++	subtaskID    *int64
++	allowPrivate bool
++	jar          http.CookieJar
++}
++
++func NewHTTPRequestTool(flowID int64, taskID, subtaskID *int64, allowPrivateEgress bool, jar http.CookieJar) Tool {
++	return &httpRequestTool{
++		flowID:       flowID,
++		taskID:       taskID,
++		subtaskID:    subtaskID,
++		allowPrivate: allowPrivateEgress,
++		jar:          jar,
++	}
++}
++
++func (h *httpRequestTool) IsAvailable() bool { return true }
++
++func (h *httpRequestTool) Handle(ctx context.Context, name string, args json.RawMessage) (string, error) {
++	if name != HTTPRequestToolName {
++		return "", fmt.Errorf("unknown tool: %s", name)
++	}
++
++	var action HTTPRequest
++	if err := json.Unmarshal(args, &action); err != nil {
++		return "", fmt.Errorf("failed to unmarshal http_request action: %w", err)
++	}
++
++	method := strings.ToUpper(strings.TrimSpace(string(action.Method)))
++	if method == "" {
++		method = http.MethodGet
++	}
++	if _, ok := httpRequestAllowedMethods[method]; !ok {
++		return fmt.Sprintf("unsupported HTTP method %q; use one of GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS", method), nil
++	}
++
++	u, err := url.Parse(strings.TrimSpace(action.Url))
++	if err != nil || u.Scheme == "" || u.Host == "" {
++		return fmt.Sprintf("invalid url %q: provide an absolute URL with an http(s) scheme and a host", action.Url), nil
++	}
++	if u.Scheme != "http" && u.Scheme != "https" {
++		return fmt.Sprintf("unsupported url scheme %q: only http and https are allowed", u.Scheme), nil
++	}
++
++	var body io.Reader
++	if action.Body != "" {
++		body = strings.NewReader(action.Body)
++	}
++	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
++	if err != nil {
++		return "", fmt.Errorf("failed to build request: %w", err)
++	}
++	for _, hdr := range action.Headers {
++		n := strings.TrimSpace(hdr.Name)
++		if n == "" {
++			continue
++		}
++		// net/http carries the Host header on req.Host, not req.Header, so a
++		// spoofed Host (vhost routing, cache poisoning) only takes effect there.
++		if strings.EqualFold(n, "Host") {
++			req.Host = hdr.Value
++			continue
++		}
++		req.Header.Set(n, hdr.Value)
++	}
++
++	client := mcp.NewEgressGuardedClient(h.allowPrivate, httpRequestTimeout)
++	client.Jar = h.jar
++	if !bool(action.FollowRedirects) {
++		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
++	}
++	defer client.CloseIdleConnections()
++
++	logger := logrus.WithContext(ctx).WithFields(enrichLogrusFields(h.flowID, h.taskID, h.subtaskID, logrus.Fields{
++		"tool":   HTTPRequestToolName,
++		"method": method,
++		"url":    u.Redacted(),
++	}))
++
++	start := time.Now()
++	resp, err := client.Do(req)
++	elapsed := time.Since(start)
++	if err != nil {
++		logger.WithError(err).Warn("http_request failed")
++		return fmt.Sprintf("%s %s failed after %dms: %s", method, u.Redacted(), elapsed.Milliseconds(), httpRequestErrorReason(err)), nil
++	}
++	defer resp.Body.Close()
++
++	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, httpRequestMaxBodyBytes+1))
++	truncated := len(raw) > httpRequestMaxBodyBytes
++	if truncated {
++		raw = raw[:httpRequestMaxBodyBytes]
++	}
++
++	return renderHTTPResponse(method, u, resp, raw, truncated, elapsed, readErr), nil
++}
++
++func renderHTTPResponse(method string, u *url.URL, resp *http.Response, body []byte, truncated bool, elapsed time.Duration, readErr error) string {
++	var b strings.Builder
++	fmt.Fprintf(&b, "%s %s -> %s (%s, %dms)\n", method, u.Redacted(), resp.Status, resp.Proto, elapsed.Milliseconds())
++
++	b.WriteString("\nResponse headers:\n")
++	keys := make([]string, 0, len(resp.Header))
++	for k := range resp.Header {
++		keys = append(keys, k)
++	}
++	sort.Strings(keys) // stable order so the agent can diff two responses
++	for _, k := range keys {
++		for _, v := range resp.Header[k] {
++			fmt.Fprintf(&b, "%s: %s\n", k, v)
++		}
++	}
++
++	b.WriteString("\nResponse body")
++	switch {
++	case readErr != nil:
++		fmt.Fprintf(&b, " (read error after %d bytes: %s)", len(body), readErr.Error())
++	case len(body) == 0:
++		b.WriteString(" (empty)")
++	case truncated:
++		fmt.Fprintf(&b, " (truncated to %d bytes", len(body))
++		if cl := resp.Header.Get("Content-Length"); cl != "" {
++			fmt.Fprintf(&b, "; Content-Length: %s", cl)
++		}
++		b.WriteString(")")
++	}
++	b.WriteString(":\n")
++	b.Write(body)
++	return b.String()
++}
++
++// httpRequestErrorReason returns a cause without the request URL, whose userinfo
++// a wrapped *url.Error would otherwise print into the result and the log.
++func httpRequestErrorReason(err error) string {
++	switch {
++	case errors.Is(err, context.Canceled):
++		return "request canceled"
++	case errors.Is(err, context.DeadlineExceeded):
++		return "request timed out"
++	}
++	var urlErr *url.Error
++	if errors.As(err, &urlErr) && urlErr.Err != nil {
++		return urlErr.Err.Error()
++	}
++	return err.Error()
++}
+diff --git a/backend/pkg/tools/http_request_test.go b/backend/pkg/tools/http_request_test.go
+new file mode 100644
+index 0000000..67a8418
+--- /dev/null
++++ b/backend/pkg/tools/http_request_test.go
+@@ -0,0 +1,225 @@
++package tools
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/cookiejar"
++	"net/http/httptest"
++	"strings"
++	"testing"
++)
++
++func newTestHTTPRequestTool(t *testing.T, allowPrivate bool) Tool {
++	t.Helper()
++	jar, err := cookiejar.New(nil)
++	if err != nil {
++		t.Fatalf("cookiejar.New: %v", err)
++	}
++	return NewHTTPRequestTool(1, nil, nil, allowPrivate, jar)
++}
++
++func callHTTPRequest(t *testing.T, tool Tool, req HTTPRequest) string {
++	t.Helper()
++	if req.Message == "" {
++		req.Message = "probe"
++	}
++	args, err := json.Marshal(req)
++	if err != nil {
++		t.Fatalf("marshal args: %v", err)
++	}
++	result, err := tool.Handle(context.Background(), HTTPRequestToolName, args)
++	if err != nil {
++		t.Fatalf("Handle returned a hard error: %v", err)
++	}
++	return result
++}
++
++func TestHTTPRequest_Handle_ReturnsStatusHeadersAndBody(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("X-Probe", "hit")
++		w.WriteHeader(http.StatusTeapot)
++		_, _ = w.Write([]byte("hello body"))
++	}))
++	defer srv.Close()
++
++	result := callHTTPRequest(t, newTestHTTPRequestTool(t, true), HTTPRequest{Method: "GET", Url: srv.URL})
++
++	for _, want := range []string{"418", "X-Probe: hit", "hello body"} {
++		if !strings.Contains(result, want) {
++			t.Errorf("result missing %q\n---\n%s", want, result)
++		}
++	}
++}
++
++func TestHTTPRequest_Handle_SendsMethodHeaderAndBody(t *testing.T) {
++	var gotMethod, gotHeader, gotBody string
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		gotMethod = r.Method
++		gotHeader = r.Header.Get("X-Token")
++		buf := make([]byte, r.ContentLength)
++		_, _ = r.Body.Read(buf)
++		gotBody = string(buf)
++	}))
++	defer srv.Close()
++
++	callHTTPRequest(t, newTestHTTPRequestTool(t, true), HTTPRequest{
++		Method:  "POST",
++		Url:     srv.URL,
++		Headers: []HTTPHeader{{Name: "X-Token", Value: "secret42"}},
++		Body:    "payload=1",
++	})
++
++	if gotMethod != http.MethodPost {
++		t.Errorf("method = %q, want POST", gotMethod)
++	}
++	if gotHeader != "secret42" {
++		t.Errorf("X-Token = %q, want secret42", gotHeader)
++	}
++	if gotBody != "payload=1" {
++		t.Errorf("body = %q, want payload=1", gotBody)
++	}
++}
++
++func TestHTTPRequest_Handle_SpoofsHostHeader(t *testing.T) {
++	var gotHost string
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		gotHost = r.Host
++	}))
++	defer srv.Close()
++
++	callHTTPRequest(t, newTestHTTPRequestTool(t, true), HTTPRequest{
++		Method:  "GET",
++		Url:     srv.URL,
++		Headers: []HTTPHeader{{Name: "Host", Value: "victim.internal"}},
++	})
++
++	if gotHost != "victim.internal" {
++		t.Errorf("server saw Host %q, want the spoofed victim.internal", gotHost)
++	}
++}
++
++func TestHTTPRequest_Handle_DoesNotFollowRedirectsByDefault(t *testing.T) {
++	mux := http.NewServeMux()
++	mux.HandleFunc("/redir", func(w http.ResponseWriter, r *http.Request) {
++		http.Redirect(w, r, "/final", http.StatusFound)
++	})
++	mux.HandleFunc("/final", func(w http.ResponseWriter, r *http.Request) {
++		_, _ = w.Write([]byte("arrived"))
++	})
++	srv := httptest.NewServer(mux)
++	defer srv.Close()
++
++	result := callHTTPRequest(t, newTestHTTPRequestTool(t, true), HTTPRequest{Method: "GET", Url: srv.URL + "/redir"})
++
++	if !strings.Contains(result, "302") {
++		t.Errorf("want the 302 itself, got\n%s", result)
++	}
++	if !strings.Contains(result, "Location: /final") {
++		t.Errorf("want the Location header surfaced, got\n%s", result)
++	}
++	if strings.Contains(result, "arrived") {
++		t.Errorf("redirect was followed but follow_redirects defaults to false\n%s", result)
++	}
++}
++
++func TestHTTPRequest_Handle_FollowsRedirectsWhenRequested(t *testing.T) {
++	mux := http.NewServeMux()
++	mux.HandleFunc("/redir", func(w http.ResponseWriter, r *http.Request) {
++		http.Redirect(w, r, "/final", http.StatusFound)
++	})
++	mux.HandleFunc("/final", func(w http.ResponseWriter, r *http.Request) {
++		_, _ = w.Write([]byte("arrived"))
++	})
++	srv := httptest.NewServer(mux)
++	defer srv.Close()
++
++	result := callHTTPRequest(t, newTestHTTPRequestTool(t, true), HTTPRequest{
++		Method:          "GET",
++		Url:             srv.URL + "/redir",
++		FollowRedirects: true,
++	})
++
++	if !strings.Contains(result, "arrived") {
++		t.Errorf("want the followed final body, got\n%s", result)
++	}
++}
++
++func TestHTTPRequest_Handle_PersistsCookiesAcrossCalls(t *testing.T) {
++	mux := http.NewServeMux()
++	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
++		http.SetCookie(w, &http.Cookie{Name: "sid", Value: "abc123"})
++	})
++	mux.HandleFunc("/whoami", func(w http.ResponseWriter, r *http.Request) {
++		if c, err := r.Cookie("sid"); err == nil {
++			_, _ = w.Write([]byte("session=" + c.Value))
++			return
++		}
++		_, _ = w.Write([]byte("anonymous"))
++	})
++	srv := httptest.NewServer(mux)
++	defer srv.Close()
++
++	tool := newTestHTTPRequestTool(t, true)
++	callHTTPRequest(t, tool, HTTPRequest{Method: "GET", Url: srv.URL + "/login"})
++	result := callHTTPRequest(t, tool, HTTPRequest{Method: "GET", Url: srv.URL + "/whoami"})
++
++	if !strings.Contains(result, "session=abc123") {
++		t.Errorf("cookie set on the first call was not replayed on the second\n%s", result)
++	}
++}
++
++func TestHTTPRequest_Handle_BlocksPrivateEgressByDefault(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = w.Write([]byte("should never be reached"))
++	}))
++	defer srv.Close()
++
++	// allowPrivate=false: the loopback httptest server must be refused at dial time.
++	result := callHTTPRequest(t, newTestHTTPRequestTool(t, false), HTTPRequest{Method: "GET", Url: srv.URL})
++
++	if !strings.Contains(result, "blocked") {
++		t.Errorf("want an egress-block message, got\n%s", result)
++	}
++	if strings.Contains(result, "should never be reached") {
++		t.Errorf("the request reached a private address despite the egress baseline\n%s", result)
++	}
++}
++
++func TestHTTPRequest_Handle_TruncatesLargeBody(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = w.Write([]byte(strings.Repeat("A", httpRequestMaxBodyBytes)))
++		_, _ = w.Write([]byte("TAILMARK"))
++	}))
++	defer srv.Close()
++
++	result := callHTTPRequest(t, newTestHTTPRequestTool(t, true), HTTPRequest{Method: "GET", Url: srv.URL})
++
++	if !strings.Contains(result, "truncated to") {
++		t.Errorf("oversized body was not marked truncated\n%s", result[:min(len(result), 400)])
++	}
++	if strings.Contains(result, "TAILMARK") {
++		t.Errorf("body past the cap leaked into the result")
++	}
++}
++
++func TestHTTPRequest_Handle_RejectsBadInputWithoutAHardError(t *testing.T) {
++	tool := newTestHTTPRequestTool(t, true)
++	cases := []struct {
++		name string
++		req  HTTPRequest
++		want string
++	}{
++		{"no scheme or host", HTTPRequest{Method: "GET", Url: "not-a-url"}, "invalid url"},
++		{"non-http scheme", HTTPRequest{Method: "GET", Url: "ftp://example.com"}, "unsupported url scheme"},
++		{"unknown method", HTTPRequest{Method: "FETCH", Url: "https://example.com"}, "unsupported HTTP method"},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			result := callHTTPRequest(t, tool, tc.req)
++			if !strings.Contains(result, tc.want) {
++				t.Errorf("result = %q, want it to contain %q", result, tc.want)
++			}
++		})
++	}
++}
+diff --git a/backend/pkg/tools/registry.go b/backend/pkg/tools/registry.go
+index 3edcd52..76ea8a8 100644
+--- a/backend/pkg/tools/registry.go
++++ b/backend/pkg/tools/registry.go
+@@ -21,6 +21,7 @@ const (
+ 	MemoristToolName           = "memorist"
+ 	MemoristResultToolName     = "memorist_result"
+ 	BrowserToolName            = "browser"
++	HTTPRequestToolName        = "http_request"
+ 	GoogleToolName             = "google"
+ 	DuckDuckGoToolName         = "duckduckgo"
+ 	TavilyToolName             = "tavily"
+@@ -108,6 +109,7 @@ var toolsTypeMapping = map[string]ToolType{
+ 	MemoristToolName:           AgentToolType,
+ 	MemoristResultToolName:     StoreAgentResultToolType,
+ 	BrowserToolName:            SearchNetworkToolType,
++	HTTPRequestToolName:        SearchNetworkToolType,
+ 	GoogleToolName:             SearchNetworkToolType,
+ 	DuckDuckGoToolName:         SearchNetworkToolType,
+ 	TavilyToolName:             SearchNetworkToolType,
+@@ -222,6 +224,15 @@ var registryDefinitions = map[string]llms.FunctionDefinition{
+ 		Description: "Opens a browser to look for additional information from the web site",
+ 		Parameters:  reflector.Reflect(&Browser{}),
+ 	},
++	HTTPRequestToolName: {
++		Name: HTTPRequestToolName,
++		Description: "Send one raw HTTP request to a target and get the exact response back — status line, all response headers, and the body (verbatim, not summarised) — for web-application testing. " +
++			"Unlike 'browser' (which renders a page), this crafts the request directly: choose the method, set arbitrary headers, send any body, and by default do NOT follow redirects so you can inspect a 3xx and its Location. " +
++			"Cookies from earlier responses are replayed automatically within the flow, so multi-step authenticated flows work across calls. " +
++			"Use it to probe IDOR, auth and access-control bypass, SSRF, request smuggling, injection reflection, open redirects and business-logic flaws, and to diff responses across calls by varying one input. " +
++			"Reaching a private, loopback or link-local address is refused unless the operator enabled private egress.",
++		Parameters: reflector.Reflect(&HTTPRequest{}),
++	},
+ 	GoogleToolName: {
+ 		Name: GoogleToolName,
+ 		Description: "Search in the google search engine, it's a fast query and the shortest content " +
+@@ -464,7 +475,7 @@ func getMessageType(name string) database.MsglogType {
+ 		return database.MsglogTypeTerminal
+ 	case FileToolName:
+ 		return database.MsglogTypeFile
+-	case BrowserToolName:
++	case BrowserToolName, HTTPRequestToolName:
+ 		return database.MsglogTypeBrowser
+ 	case MemoristToolName, SearchToolName, GoogleToolName, DuckDuckGoToolName, TavilyToolName, FirecrawlToolName,
+ 		TraversaalToolName, PerplexityToolName, SearxngToolName, SploitusToolName, WebSearchToolName,
+@@ -485,7 +496,7 @@ func getMessageResultFormat(name string) database.MsglogResultFormat {
+ 	switch name {
+ 	case TerminalToolName:
+ 		return database.MsglogResultFormatTerminal
+-	case FileToolName, BrowserToolName:
++	case FileToolName, BrowserToolName, HTTPRequestToolName:
+ 		return database.MsglogResultFormatPlain
+ 	default:
+ 		return database.MsglogResultFormatMarkdown
+diff --git a/backend/pkg/tools/tools.go b/backend/pkg/tools/tools.go
+index b1c9ea9..4fcbc10 100644
+--- a/backend/pkg/tools/tools.go
++++ b/backend/pkg/tools/tools.go
+@@ -8,6 +8,8 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"io/fs"
++	"net/http"
++	"net/http/cookiejar"
+ 	"os"
+ 	"path"
+ 	"path/filepath"
+@@ -190,10 +192,26 @@ type flowToolsExecutor struct {
+ 	functions      *Functions
+ 	replacer       anonymizer.Replacer
+ 
++	httpJar     http.CookieJar
++	httpJarOnce sync.Once
++
+ 	definitions map[string]llms.FunctionDefinition
+ 	handlers    map[string]ExecutorHandler
+ }
+ 
++// httpRequestJar returns the flow's cookie jar for the http_request tool, built
++// once and shared across every subtask executor so a session established on one
++// call authenticates later calls. A jar constructor with a nil options argument
++// never errors, so a failure leaves the tool cookie-less rather than unbuilt.
++func (fte *flowToolsExecutor) httpRequestJar() http.CookieJar {
++	fte.httpJarOnce.Do(func() {
++		if jar, err := cookiejar.New(nil); err == nil {
++			fte.httpJar = jar
++		}
++	})
++	return fte.httpJar
++}
++
+ type ContextToolsExecutor interface {
+ 	Tools() []llms.Tool
+ 	// Execute returns an error only when the tool produced no result: callers run the tool again on error.
+@@ -1418,6 +1436,18 @@ func (fte *flowToolsExecutor) GetPentesterExecutor(cfg PentesterExecutorConfig)
+ 		ce.handlers[BrowserToolName] = browser.Handle
+ 	}
+ 
++	httpRequest := NewHTTPRequestTool(
++		fte.flowID,
++		cfg.TaskID,
++		cfg.SubtaskID,
++		fte.cfg.HTTPRequestAllowPrivateEgress,
++		fte.httpRequestJar(),
++	)
++	if httpRequest.IsAvailable() {
++		ce.definitions = append(ce.definitions, registryDefinitions[HTTPRequestToolName])
++		ce.handlers[HTTPRequestToolName] = httpRequest.Handle
++	}
++
+ 	guide := NewGuideTool(
+ 		fte.userID,
+ 		fte.flowID,
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 427c47e..d765e1d 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -141,6 +141,7 @@ services:
+       - MCP_SERVERS_CONFIG_PATH=${MCP_SERVERS_CONFIG_PATH:-}
+       - MCP_CALL_TIMEOUT=${MCP_CALL_TIMEOUT:-}
+       - MCP_ALLOW_PRIVATE_EGRESS=${MCP_ALLOW_PRIVATE_EGRESS:-}
++      - HTTP_REQUEST_ALLOW_PRIVATE_EGRESS=${HTTP_REQUEST_ALLOW_PRIVATE_EGRESS:-}
+       - GUARDRAILS_ENABLED=${GUARDRAILS_ENABLED:-}
+       - GUARDRAILS_ACTION=${GUARDRAILS_ACTION:-}
+       - PROXY_URL=${PROXY_URL:-}

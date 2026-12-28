@@ -3,7 +3,40 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
-## [unreleased]
+## [0.9.0] - 2026-12-28
+### Added
+- Native `http_request` tool for the pentester agent
+  (core/patches/0009-http-request-tool.patch). A repeater-grade raw-HTTP
+  primitive: arbitrary method, URL, headers (including a spoofable `Host`) and
+  body; the exact response handed back verbatim — status line, all response
+  headers (sorted for cross-call diffing) and the body — with timing. Redirects
+  are **not** followed by default (`follow_redirects`) so a 3xx and its
+  `Location` can be inspected directly. A **per-flow cookie jar** replays cookies
+  across calls, so a login on one call authenticates the next (stateful auth,
+  access-control and session testing). **Why:** the engine could scrape a page
+  (`browser`) or shell out through `terminal`, but had no first-class way to
+  craft and diff raw requests — the core primitive behind IDOR, auth/access
+  bypass, SSRF, request smuggling, injection reflection, open-redirect and
+  business-logic testing.
+- **Trust-boundary reuse — no parallel SSRF path.** The tool rides the exact
+  egress guard patch 0005 introduced: `pkg/mcp` now exports
+  `NewEgressGuardedClient`, and its dial-time error was made product/flag-neutral
+  so both callers share it. Reaching a private, loopback or link-local address is
+  refused unless the operator sets the new `HTTP_REQUEST_ALLOW_PRIVATE_EGRESS`
+  (default `false`); turn it on for internal or lab targets. Being a
+  `SearchNetworkToolType`, the tool sits on the external boundary, so the
+  guardrails layer (patch 0006) screens its outbound arguments and inbound
+  response when guardrails are enabled.
+- **Design — no migration, no schema change.** The tool reuses the existing
+  `MsglogTypeBrowser` operator-log type and adds no enum, table or query, so the
+  live DB's goose level stays at the pinned `MIGRATION_LEVEL` (20260722). Its
+  result is deliberately **off** the summariser allow-list — a pentester needs the
+  exact bytes, not a summary — and is capped at 64 KiB with a truncation marker to
+  bound context and log size. Offered only to the pentester executor.
+- Clean-room reimplementation: original Go in Ronin's tool/registry/executor
+  patterns; the ported behaviour is the generic capability of an HTTP
+  request/response primitive. No third-party source was copied.
+
 ### Changed
 - Clean-room / RE governance hardening across the `/feature` workflow and repo
   rules. **Why:** clean-room addresses copyright only — not patents, EULA/anti-RE
