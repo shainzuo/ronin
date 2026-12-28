@@ -20,6 +20,36 @@ moves and patch/client changes so any shipped image is traceable.
   - `.gitignore`: ignore the private RE intake ledger (`docs/rea-intake/`,
     `*.intake.local.md`) and editor `*.bak` backups.
 
+## [0.8.0] - 2026-12-28
+### Added
+- Hard per-flow cost ceiling (core/patches/0008-flow-cost-cap.patch). New
+  `AGENT_COST_LIMIT_USD` (dollars, default `0` = unlimited): at or above it, a
+  flow's agent chains stop **before their next model call** and the run is halted
+  with `ErrCostLimitExceeded`, surfaced on the operator message log. **Why:**
+  Ronin already *metered* per-flow cost but never *enforced* a ceiling, so a
+  runaway or looping flow could bill without bound — an enforced cap is the one
+  piece CAI's `CAI_PRICE_LIMIT` had that Ronin lacked.
+- **Design — no migration, no new query.** The cap reads the existing
+  `GetFlowUsageStats` per-flow cost aggregate (summed from `msgchains`), so there
+  is no new table, column or query and the live DB's goose level stays equal to
+  the pinned `MIGRATION_LEVEL` (20260722). Enforcement sits at the single agent-
+  chain loop checkpoint (`pkg/providers/performer.go`), beside the existing
+  iteration limit; because every chain of the flow tests the same cumulative
+  total, one crossing halts the whole run as each further chain returns on its
+  first iteration. Cost is metered *after* a call, so the ceiling can be overshot
+  by at most one call — unavoidable without pricing a call in advance. A metering
+  read error logs and lets that one iteration proceed (fail-safe, never fail-open
+  silently nor crash the run).
+- Clean-room reimplementation: original code in Ronin's patterns; the ported
+  behaviour is the generic capability of a budget ceiling that halts an agent run.
+  No third-party source was copied.
+
+### Note
+- The **turn / tool-call** half of this capability already shipped upstream:
+  `MAX_GENERAL_AGENT_TOOL_CALLS` (100) and `MAX_LIMITED_AGENT_TOOL_CALLS` (20) cap
+  iterations per agent chain. This release adds the missing **cost** ceiling; the
+  two together are the hard cost/turn caps.
+
 ## [0.7.0] - 2026-12-28
 ### Added
 - Guardrails activity / trips view: guardrail trips are now surfaced to the

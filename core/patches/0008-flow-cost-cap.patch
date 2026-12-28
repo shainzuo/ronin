@@ -1,0 +1,152 @@
+diff --git a/.env.example b/.env.example
+index 0f44e14..600a068 100644
+--- a/.env.example
++++ b/.env.example
+@@ -205,6 +205,10 @@ EXECUTION_MONITOR_TOTAL_TOOL_LIMIT=
+ MAX_GENERAL_AGENT_TOOL_CALLS=
+ MAX_LIMITED_AGENT_TOOL_CALLS=
+ 
++## Hard per-flow model spend ceiling in USD (0 = unlimited). At or above it the
++## flow's agents stop before their next model call and the run is halted.
++AGENT_COST_LIMIT_USD=
++
+ ## Agent planning step for pentester, coder, installer
+ # CE only: the Enterprise planner plans every subtask itself and ignores this
+ AGENT_PLANNING_STEP_ENABLED=
+diff --git a/backend/pkg/config/config.go b/backend/pkg/config/config.go
+index 9ec5add..260f180 100644
+--- a/backend/pkg/config/config.go
++++ b/backend/pkg/config/config.go
+@@ -317,6 +317,11 @@ type Config struct {
+ 	MaxGeneralAgentToolCalls int `env:"MAX_GENERAL_AGENT_TOOL_CALLS" envDefault:"100"`
+ 	MaxLimitedAgentToolCalls int `env:"MAX_LIMITED_AGENT_TOOL_CALLS" envDefault:"20"`
+ 
++	// AgentCostLimitUSD caps a flow's cumulative model spend in US dollars. At or
++	// above it the flow's agent chains stop before their next model call, so a
++	// runaway flow cannot bill without bound. Zero or negative disables the cap.
++	AgentCostLimitUSD float64 `env:"AGENT_COST_LIMIT_USD" envDefault:"0"`
++
+ 	// === Agent Planning Phase Configuration ===
+ 	AgentPlanningStepEnabled bool `env:"AGENT_PLANNING_STEP_ENABLED" envDefault:"false"`
+ 
+diff --git a/backend/pkg/config/config_test.go b/backend/pkg/config/config_test.go
+index 23c94d8..41e7596 100644
+--- a/backend/pkg/config/config_test.go
++++ b/backend/pkg/config/config_test.go
+@@ -166,7 +166,7 @@ func clearConfigEnv(t *testing.T) {
+ 		"OTEL_HOST", "LANGFUSE_BASE_URL", "LANGFUSE_PROJECT_ID", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY",
+ 		"GRAPHITI_ENABLED", "GRAPHITI_TIMEOUT", "GRAPHITI_URL",
+ 		"EXECUTION_MONITOR_ENABLED", "EXECUTION_MONITOR_SAME_TOOL_LIMIT", "EXECUTION_MONITOR_TOTAL_TOOL_LIMIT",
+-		"MAX_GENERAL_AGENT_TOOL_CALLS", "MAX_LIMITED_AGENT_TOOL_CALLS",
++		"MAX_GENERAL_AGENT_TOOL_CALLS", "MAX_LIMITED_AGENT_TOOL_CALLS", "AGENT_COST_LIMIT_USD",
+ 		"AGENT_PLANNING_STEP_ENABLED",
+ 		"MCP_ENABLED", "MCP_SERVERS", "MCP_SERVERS_CONFIG_PATH", "MCP_CALL_TIMEOUT", "MCP_ALLOW_PRIVATE_EGRESS",
+ 		"GUARDRAILS_ENABLED", "GUARDRAILS_ACTION",
+@@ -238,6 +238,7 @@ func TestConfig_NewConfig_FillsDefaultsForAnEmptyEnvironment(t *testing.T) {
+ 	assert.Equal(t, 40, config.ExecutionMonitorTotalToolLimit)
+ 	assert.Equal(t, 100, config.MaxGeneralAgentToolCalls)
+ 	assert.Equal(t, 20, config.MaxLimitedAgentToolCalls)
++	assert.Equal(t, 0.0, config.AgentCostLimitUSD)
+ 	assert.Equal(t, false, config.AgentPlanningStepEnabled)
+ }
+ 
+@@ -258,6 +259,7 @@ func TestConfig_NewConfig_ReadsTheEnvironment(t *testing.T) {
+ 			"EXECUTION_MONITOR_TOTAL_TOOL_LIMIT": "15",
+ 			"MAX_GENERAL_AGENT_TOOL_CALLS":       "150",
+ 			"MAX_LIMITED_AGENT_TOOL_CALLS":       "30",
++			"AGENT_COST_LIMIT_USD":               "2.5",
+ 			"AGENT_PLANNING_STEP_ENABLED":        "true",
+ 		} {
+ 			t.Setenv(name, value)
+@@ -280,6 +282,7 @@ func TestConfig_NewConfig_ReadsTheEnvironment(t *testing.T) {
+ 		assert.Equal(t, 15, config.ExecutionMonitorTotalToolLimit)
+ 		assert.Equal(t, 150, config.MaxGeneralAgentToolCalls)
+ 		assert.Equal(t, 30, config.MaxLimitedAgentToolCalls)
++		assert.Equal(t, 2.5, config.AgentCostLimitUSD)
+ 		assert.Equal(t, true, config.AgentPlanningStepEnabled)
+ 	})
+ 
+diff --git a/backend/pkg/providers/performer.go b/backend/pkg/providers/performer.go
+index c905bff..9631871 100644
+--- a/backend/pkg/providers/performer.go
++++ b/backend/pkg/providers/performer.go
+@@ -49,6 +49,11 @@ const (
+ // still trustworthy.
+ var ErrAgentModelCall = errors.New("agent model call failed")
+ 
++// ErrCostLimitExceeded halts an agent chain once the flow's cumulative model
++// spend has reached AGENT_COST_LIMIT_USD. It is distinct from ErrAgentModelCall:
++// no model response was attempted, and the run must not fall back and continue.
++var ErrCostLimitExceeded = errors.New("flow cost limit exceeded")
++
+ type callResult struct {
+ 	streamID  int64
+ 	funcCalls []llms.ToolCall
+@@ -57,6 +62,29 @@ type callResult struct {
+ 	content   string
+ }
+ 
++// flowCostUSD is the flow's cumulative model spend so far, input plus output, in
++// US dollars, summed across every agent chain of the flow from the metered usage.
++func (fp *flowProvider) flowCostUSD(ctx context.Context) (float64, error) {
++	stats, err := fp.db.GetFlowUsageStats(ctx, fp.flowID)
++	if err != nil {
++		return 0, err
++	}
++	return stats.TotalUsageCostIn + stats.TotalUsageCostOut, nil
++}
++
++// surfaceCostLimit records on the operator message log why the run stopped. Best
++// effort and nil-safe: a flow restored without a message log still halts, just
++// without this line.
++func (fp *flowProvider) surfaceCostLimit(ctx context.Context, taskID, subtaskID *int64, msg string) {
++	msgLog := fp.msgLog
++	if msgLog == nil {
++		return
++	}
++	if _, err := msgLog.PutMsg(context.WithoutCancel(ctx), database.MsglogTypeReport, taskID, subtaskID, 0, "", msg); err != nil {
++		logrus.WithContext(ctx).WithError(err).Warn("failed to surface flow cost limit on message log")
++	}
++}
++
+ func (fp *flowProvider) performAgentChain(
+ 	ctx context.Context,
+ 	optAgentType pconfig.ProviderOptionsType,
+@@ -116,6 +144,25 @@ func (fp *flowProvider) performAgentChain(
+ 	}
+ 
+ 	for iteration := 0; ; iteration++ {
++		// Budget gate before each model call. Cost is metered after a call, so this
++		// sees spend through the previous iteration: the ceiling can be overshot by
++		// at most one call, which is unavoidable without pricing a call in advance.
++		// Every chain of the flow checks the same cumulative total, so once the
++		// ceiling is crossed each further chain halts on its first iteration.
++		if limit := fp.cfg.AgentCostLimitUSD; limit > 0 {
++			spent, err := fp.flowCostUSD(ctx)
++			if err != nil {
++				// A metering failure must neither silently lift the ceiling nor crash
++				// the run: record it and let this one iteration proceed.
++				obs.LogErrorOrCancel(logger, err, "failed to read flow cost for budget check")
++			} else if spent >= limit {
++				msg := fmt.Sprintf("flow cost limit reached: $%.4f spent of $%.4f ceiling (AGENT_COST_LIMIT_USD); halting the run", spent, limit)
++				logger.WithFields(logrus.Fields{"spent_usd": spent, "limit_usd": limit}).Warn(msg)
++				fp.surfaceCostLimit(ctx, taskID, subtaskID, msg)
++				return fmt.Errorf("%w: %s", ErrCostLimitExceeded, msg)
++			}
++		}
++
+ 		if iteration >= maxCallsLimit {
+ 			msg := fmt.Sprintf("agent chain exceeded maximum iterations (%d)", maxCallsLimit)
+ 			logger.WithField("iteration", iteration).Error(msg)
+diff --git a/docker-compose.yml b/docker-compose.yml
+index c566a92..427c47e 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -134,6 +134,7 @@ services:
+       - EXECUTION_MONITOR_TOTAL_TOOL_LIMIT=${EXECUTION_MONITOR_TOTAL_TOOL_LIMIT:-}
+       - MAX_GENERAL_AGENT_TOOL_CALLS=${MAX_GENERAL_AGENT_TOOL_CALLS:-}
+       - MAX_LIMITED_AGENT_TOOL_CALLS=${MAX_LIMITED_AGENT_TOOL_CALLS:-}
++      - AGENT_COST_LIMIT_USD=${AGENT_COST_LIMIT_USD:-}
+       - AGENT_PLANNING_STEP_ENABLED=${AGENT_PLANNING_STEP_ENABLED:-}
+       - MCP_ENABLED=${MCP_ENABLED:-}
+       - MCP_SERVERS=${MCP_SERVERS:-}
