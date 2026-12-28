@@ -20,6 +20,43 @@ moves and patch/client changes so any shipped image is traceable.
   - `.gitignore`: ignore the private RE intake ledger (`docs/rea-intake/`,
     `*.intake.local.md`) and editor `*.bak` backups.
 
+## [0.6.0] - 2026-12-28
+### Added
+- Agent guardrails: an optional, off-by-default safety layer that screens the
+  agent's **external tool boundary** (core/patches/0006-guardrails.patch). When
+  `GUARDRAILS_ENABLED=true`, untrusted content returning from external tools (MCP
+  servers, web/search) is scanned for **prompt-injection markers**, and outbound
+  tool arguments are scanned for the **platform's own secrets** before they leave.
+  `GUARDRAILS_ACTION` is `warn` (log + flag, continue — default) or `block`
+  (withhold the content / refuse the call). **Why:** v0.5.0's MCP HTTP transport
+  opened a new trust boundary (the backend ingesting remote content and making
+  outbound calls); its intake flagged a guardrail layer as the pairing. This is
+  capability gap #3 from the CAI port backlog.
+  - New package `pkg/guardrails` — a process-global guard (built once at startup,
+    like the shared anonymizer), with rules-based injection detection and a
+    secret-leak scan that reuses `config.GetSecretPatterns()` as the single source
+    of truth. A nil/disabled guard is a no-op, so screening adds nothing when off.
+  - Hooked in the tool-call executor (`pkg/tools`): inbound screening on results
+    from external-boundary tools (MCP `mcp__*`, web/search), outbound screening on
+    their arguments. Sandbox-internal tools (terminal, file, code) are not screened
+    in this cut — running offensive commands is the job; the guard defends against
+    hijack via untrusted tool/web output and against exfiltrating platform secrets.
+  - Deliberate first-cut choices (operator-approved): **warn by default** (a hard
+    block mid-engagement is disruptive on a live platform; block is opt-in);
+    **rules-first** detection (cheap, deterministic — an LLM-as-judge mode can layer
+    on later and would couple to the future cost-cap feature); **tool-call layer
+    first** (extensible to the message/controller layer later).
+  - Trips are logged with flow/task/subtask context. Off by default; when off,
+    behavior is byte-for-byte v0.5.0. No Dockerfile change, no DB migration. New
+    env vars mirrored in `.env.example`, `docker-compose.yml`, `config_test.go`.
+  - Clean-room reimplementation: guardrails is a generic agent-safety capability
+    (input/output-guardrail + tripwire pattern; prompt-injection defense), built
+    from standard practice and public references — not from CAI's proprietary
+    `src/cai` (only `src/cai/agents` is MIT; the rest is non-commercial-licensed,
+    so a close port would be prohibited for a commercial product). Tests:
+    injection warn/block, secret-leak detection, benign-not-tripped, disabled/nil
+    no-op.
+
 ## [0.5.0] - 2026-12-28
 ### Added
 - MCP HTTP transport: agents can now consume **remote (URL-based) MCP servers**,
