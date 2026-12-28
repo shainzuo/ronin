@@ -1,7 +1,8 @@
-# Overlay build: compile ONLY the patched Go binary and drop it onto the
-# official pre-built base image. Reuses frontend, entrypoint, migrations, assets.
+# Overlay build: compile the patched Go binary AND the patched frontend, then drop
+# both onto the official pre-built base image. Reuses entrypoint, migrations, assets.
 # Build context MUST be a patched upstream checkout (scripts/build.sh handles that).
 ARG GO_IMAGE=golang:1.26-bookworm
+ARG NODE_IMAGE=node:24-bookworm
 ARG BASE_IMAGE=vxcontrol/pentagi:latest-ce
 
 FROM ${GO_IMAGE} AS build
@@ -12,6 +13,18 @@ RUN go mod download
 COPY backend/ .
 RUN go build -trimpath -o /pentagi ./cmd/pentagi
 
+# Frontend build: the overlay owns UI changes (e.g. the MCP settings page), so the
+# patched SPA must be compiled here and replace the stock one baked into the base.
+FROM ${NODE_IMAGE} AS frontend
+WORKDIR /app/frontend
+RUN corepack enable
+# pnpm-workspace.yaml carries the dependency overrides the lockfile was built
+# with; omit it and --frozen-lockfile aborts with a config mismatch.
+COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
+RUN corepack pnpm install --frozen-lockfile
+COPY frontend/ .
+RUN corepack pnpm run build
+
 FROM ${BASE_IMAGE}
 # Node.js runtime for stdio MCP servers launched via npx (MCP client feature).
 # The base image is Alpine and runs as the unprivileged "pentagi" user, so the
@@ -19,6 +32,10 @@ FROM ${BASE_IMAGE}
 # under HOME, which is not writable here, so point it at the mounted data volume.
 USER root
 RUN apk add --no-cache nodejs npm
+# Replace the stock SPA with the patched build. rm first so stale hashed assets
+# from the base image do not linger beside the new ones.
+RUN rm -rf /opt/pentagi/fe
+COPY --from=frontend /app/frontend/dist /opt/pentagi/fe
 USER pentagi
 ENV NPM_CONFIG_CACHE=/opt/pentagi/data/.npm
 COPY --from=build /pentagi /opt/pentagi/bin/pentagi

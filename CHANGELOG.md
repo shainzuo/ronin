@@ -20,6 +20,47 @@ moves and patch/client changes so any shipped image is traceable.
   - `.gitignore`: ignore the private RE intake ledger (`docs/rea-intake/`,
     `*.intake.local.md`) and editor `*.bak` backups.
 
+## [0.4.0] - 2026-12-28
+### Added
+- MCP server management UI: a dedicated **Settings → MCP Servers** page with full
+  CRUD over Model Context Protocol servers (core/patches/0004-mcp-frontend.patch).
+  Admins can add, edit, enable/disable and delete stdio MCP servers (command,
+  args, env) from the web UI and see each server's live connection status and the
+  tools it exposes. **Why:** v0.3.x wired MCP into every agent, but servers could
+  only be configured through the `MCP_SERVERS` env var or a static file, which
+  needs a redeploy to change; the ask was a page to manage them at runtime.
+  - Backend: new GraphQL `mcpServers` query and `createMCPServer` /
+    `updateMCPServer` / `deleteMCPServer` mutations, all gated on the
+    `settings.admin` privilege — MCP servers run arbitrary subprocess commands and
+    their env may hold secrets, so non-admins must not manage them. Resolvers in
+    `pkg/graph/mcp.go` + `schema.resolvers.go`; schema in `schema.graphqls`
+    (regenerated gqlgen + frontend graphql-codegen).
+  - Persistence is **file-based** (JSON at `MCPStorePath()`, default
+    `<DataDir>/mcp-servers.json`), deliberately NOT a new DB table: that keeps the
+    live DB's goose level equal to the pin (`MIGRATION_LEVEL=20260722`) with no new
+    migration, preserving the build's schema-safety guarantee. The store is seeded
+    once from the inline `MCP_SERVERS` config when the file is absent; thereafter
+    the UI is the source of truth.
+  - The MCP manager (`pkg/mcp/manager.go`) was reworked for CRUD: thread-safe
+    List/Enabled/Upsert/Delete, atomic persist (temp + rename), and per-server
+    status tracking (connected / disabled / unsupported / failed). Mutations are
+    refused while `MCP_ENABLED=false`.
+  - Clean-room reimplementation: the page follows Ronin/PentAGI's existing
+    settings-page patterns (Apollo query/mutation hooks, shadcn primitives); no
+    third-party source was copied.
+
+### Changed
+- `core/docker/Dockerfile.overlay` now builds the patched frontend. Previously the
+  overlay compiled only the Go backend and reused the stock SPA from the base
+  image, so UI changes could not ship. A new `frontend` build stage (node:24,
+  `corepack pnpm install --frozen-lockfile` + vite build) produces `dist`, and the
+  final stage replaces `/opt/pentagi/fe` with it. **Why:** the MCP page is the
+  first Ronin-owned UI change and needs a real frontend build baked into the image.
+  - The frozen install needs `pnpm-workspace.yaml` (it carries the dependency
+    `overrides` the lockfile was pinned against), so the stage copies it alongside
+    `package.json` and `pnpm-lock.yaml`; omitting it aborts the install with
+    `ERR_PNPM_LOCKFILE_CONFIG_MISMATCH`.
+
 ## [0.3.2] - 2026-12-28
 ### Changed
 - Broadened MCP tool injection (core/patches/0003-mcp-client.patch) from the

@@ -1,0 +1,4053 @@
+diff --git a/backend/pkg/config/config.go b/backend/pkg/config/config.go
+index 051d332..255765e 100644
+--- a/backend/pkg/config/config.go
++++ b/backend/pkg/config/config.go
+@@ -357,6 +357,16 @@ func (c *Config) MCPCallTimeoutDuration() time.Duration {
+ 	return time.Duration(c.MCPCallTimeout) * time.Second
+ }
+ 
++// MCPStorePath is the writable JSON file the MCP management API reads and writes.
++// It is MCPServersConfigPath when set, else a default under DataDir so edits from
++// the UI always have a file to persist to.
++func (c *Config) MCPStorePath() string {
++	if c.MCPServersConfigPath != "" {
++		return c.MCPServersConfigPath
++	}
++	return filepath.Join(c.DataDir, "mcp-servers.json")
++}
++
+ func NewConfig() (*Config, error) {
+ 	_ = godotenv.Load()
+ 
+diff --git a/backend/pkg/graph/generated.go b/backend/pkg/graph/generated.go
+index baf3c0b..0cbf4e3 100644
+--- a/backend/pkg/graph/generated.go
++++ b/backend/pkg/graph/generated.go
+@@ -302,6 +302,28 @@ type ComplexityRoot struct {
+ 		Score    func(childComplexity int) int
+ 	}
+ 
++	MCPEnvVar struct {
++		Key   func(childComplexity int) int
++		Value func(childComplexity int) int
++	}
++
++	MCPServer struct {
++		Args     func(childComplexity int) int
++		Command  func(childComplexity int) int
++		Disabled func(childComplexity int) int
++		Env      func(childComplexity int) int
++		Error    func(childComplexity int) int
++		Name     func(childComplexity int) int
++		Status   func(childComplexity int) int
++		Tools    func(childComplexity int) int
++		URL      func(childComplexity int) int
++	}
++
++	MCPTool struct {
++		Description func(childComplexity int) int
++		Name        func(childComplexity int) int
++	}
++
+ 	MessageLog struct {
+ 		CreatedAt    func(childComplexity int) int
+ 		FlowID       func(childComplexity int) int
+@@ -365,6 +387,7 @@ type ComplexityRoot struct {
+ 		CreateFlow              func(childComplexity int, modelProvider string, input string, resourceIds []int64) int
+ 		CreateFlowTemplate      func(childComplexity int, input model.CreateFlowTemplateInput) int
+ 		CreateKnowledgeDocument func(childComplexity int, input model.CreateKnowledgeDocumentInput) int
++		CreateMCPServer         func(childComplexity int, input model.MCPServerInput) int
+ 		CreatePrompt            func(childComplexity int, typeArg model.PromptType, template string) int
+ 		CreateProvider          func(childComplexity int, name string, typeArg model.ProviderType, agents model.AgentsConfig) int
+ 		DeleteAPIToken          func(childComplexity int, tokenID string) int
+@@ -373,6 +396,7 @@ type ComplexityRoot struct {
+ 		DeleteFlow              func(childComplexity int, flowID int64) int
+ 		DeleteFlowTemplate      func(childComplexity int, templateID int64) int
+ 		DeleteKnowledgeDocument func(childComplexity int, id string) int
++		DeleteMCPServer         func(childComplexity int, name string) int
+ 		DeletePrompt            func(childComplexity int, promptID int64) int
+ 		DeleteProvider          func(childComplexity int, providerID int64) int
+ 		FinishFlow              func(childComplexity int, flowID int64) int
+@@ -386,6 +410,7 @@ type ComplexityRoot struct {
+ 		UpdateAPIToken          func(childComplexity int, tokenID string, input model.UpdateAPITokenInput) int
+ 		UpdateFlowTemplate      func(childComplexity int, templateID int64, input model.UpdateFlowTemplateInput) int
+ 		UpdateKnowledgeDocument func(childComplexity int, id string, input model.UpdateKnowledgeDocumentInput) int
++		UpdateMCPServer         func(childComplexity int, name string, input model.MCPServerInput) int
+ 		UpdatePrompt            func(childComplexity int, promptID int64, template string) int
+ 		UpdateProvider          func(childComplexity int, providerID int64, name string, agents model.AgentsConfig) int
+ 		ValidatePrompt          func(childComplexity int, typeArg model.PromptType, template string) int
+@@ -495,6 +520,7 @@ type ComplexityRoot struct {
+ 		FlowsStatsTotal                 func(childComplexity int) int
+ 		KnowledgeDocument               func(childComplexity int, id string) int
+ 		KnowledgeDocuments              func(childComplexity int, filter *model.KnowledgeFilter, withContent bool) int
++		McpServers                      func(childComplexity int) int
+ 		MessageLogs                     func(childComplexity int, flowID int64) int
+ 		Providers                       func(childComplexity int) int
+ 		Resources                       func(childComplexity int, path *string, recursive *bool) int
+@@ -802,6 +828,9 @@ type MutationResolver interface {
+ 	RenameKnowledgeDocument(ctx context.Context, id string, question string) (*model.KnowledgeDocument, error)
+ 	DeleteKnowledgeDocument(ctx context.Context, id string) (model.ResultType, error)
+ 	AnonymizeText(ctx context.Context, text string) (string, error)
++	CreateMCPServer(ctx context.Context, input model.MCPServerInput) (*model.MCPServer, error)
++	UpdateMCPServer(ctx context.Context, name string, input model.MCPServerInput) (*model.MCPServer, error)
++	DeleteMCPServer(ctx context.Context, name string) (model.ResultType, error)
+ }
+ type QueryResolver interface {
+ 	Providers(ctx context.Context) ([]*model.Provider, error)
+@@ -848,6 +877,7 @@ type QueryResolver interface {
+ 	KnowledgeDocuments(ctx context.Context, filter *model.KnowledgeFilter, withContent bool) ([]*model.KnowledgeDocument, error)
+ 	KnowledgeDocument(ctx context.Context, id string) (*model.KnowledgeDocument, error)
+ 	SearchKnowledge(ctx context.Context, query string, filter *model.KnowledgeFilter, limit *int) ([]*model.KnowledgeDocumentWithScore, error)
++	McpServers(ctx context.Context) ([]*model.MCPServer, error)
+ }
+ type SubscriptionResolver interface {
+ 	FlowCreated(ctx context.Context) (<-chan *model.Flow, error)
+@@ -2010,6 +2040,87 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
+ 
+ 		return e.ComplexityRoot.KnowledgeDocumentWithScore.Score(childComplexity), true
+ 
++	case "MCPEnvVar.key":
++		if e.ComplexityRoot.MCPEnvVar.Key == nil {
++			break
++		}
++
++		return e.ComplexityRoot.MCPEnvVar.Key(childComplexity), true
++	case "MCPEnvVar.value":
++		if e.ComplexityRoot.MCPEnvVar.Value == nil {
++			break
++		}
++
++		return e.ComplexityRoot.MCPEnvVar.Value(childComplexity), true
++
++	case "MCPServer.args":
++		if e.ComplexityRoot.MCPServer.Args == nil {
++			break
++		}
++
++		return e.ComplexityRoot.MCPServer.Args(childComplexity), true
++	case "MCPServer.command":
++		if e.ComplexityRoot.MCPServer.Command == nil {
++			break
++		}
++
++		return e.ComplexityRoot.MCPServer.Command(childComplexity), true
++	case "MCPServer.disabled":
++		if e.ComplexityRoot.MCPServer.Disabled == nil {
++			break
++		}
++
++		return e.ComplexityRoot.MCPServer.Disabled(childComplexity), true
++	case "MCPServer.env":
++		if e.ComplexityRoot.MCPServer.Env == nil {
++			break
++		}
++
++		return e.ComplexityRoot.MCPServer.Env(childComplexity), true
++	case "MCPServer.error":
++		if e.ComplexityRoot.MCPServer.Error == nil {
++			break
++		}
++
++		return e.ComplexityRoot.MCPServer.Error(childComplexity), true
++	case "MCPServer.name":
++		if e.ComplexityRoot.MCPServer.Name == nil {
++			break
++		}
++
++		return e.ComplexityRoot.MCPServer.Name(childComplexity), true
++	case "MCPServer.status":
++		if e.ComplexityRoot.MCPServer.Status == nil {
++			break
++		}
++
++		return e.ComplexityRoot.MCPServer.Status(childComplexity), true
++	case "MCPServer.tools":
++		if e.ComplexityRoot.MCPServer.Tools == nil {
++			break
++		}
++
++		return e.ComplexityRoot.MCPServer.Tools(childComplexity), true
++	case "MCPServer.url":
++		if e.ComplexityRoot.MCPServer.URL == nil {
++			break
++		}
++
++		return e.ComplexityRoot.MCPServer.URL(childComplexity), true
++
++	case "MCPTool.description":
++		if e.ComplexityRoot.MCPTool.Description == nil {
++			break
++		}
++
++		return e.ComplexityRoot.MCPTool.Description(childComplexity), true
++	case "MCPTool.name":
++		if e.ComplexityRoot.MCPTool.Name == nil {
++			break
++		}
++
++		return e.ComplexityRoot.MCPTool.Name(childComplexity), true
++
+ 	case "MessageLog.createdAt":
+ 		if e.ComplexityRoot.MessageLog.CreatedAt == nil {
+ 			break
+@@ -2320,6 +2431,17 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
+ 		}
+ 
+ 		return e.ComplexityRoot.Mutation.CreateKnowledgeDocument(childComplexity, args["input"].(model.CreateKnowledgeDocumentInput)), true
++	case "Mutation.createMCPServer":
++		if e.ComplexityRoot.Mutation.CreateMCPServer == nil {
++			break
++		}
++
++		args, err := ec.field_Mutation_createMCPServer_args(ctx, rawArgs)
++		if err != nil {
++			return 0, false
++		}
++
++		return e.ComplexityRoot.Mutation.CreateMCPServer(childComplexity, args["input"].(model.MCPServerInput)), true
+ 	case "Mutation.createPrompt":
+ 		if e.ComplexityRoot.Mutation.CreatePrompt == nil {
+ 			break
+@@ -2408,6 +2530,17 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
+ 		}
+ 
+ 		return e.ComplexityRoot.Mutation.DeleteKnowledgeDocument(childComplexity, args["id"].(string)), true
++	case "Mutation.deleteMCPServer":
++		if e.ComplexityRoot.Mutation.DeleteMCPServer == nil {
++			break
++		}
++
++		args, err := ec.field_Mutation_deleteMCPServer_args(ctx, rawArgs)
++		if err != nil {
++			return 0, false
++		}
++
++		return e.ComplexityRoot.Mutation.DeleteMCPServer(childComplexity, args["name"].(string)), true
+ 	case "Mutation.deletePrompt":
+ 		if e.ComplexityRoot.Mutation.DeletePrompt == nil {
+ 			break
+@@ -2551,6 +2684,17 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
+ 		}
+ 
+ 		return e.ComplexityRoot.Mutation.UpdateKnowledgeDocument(childComplexity, args["id"].(string), args["input"].(model.UpdateKnowledgeDocumentInput)), true
++	case "Mutation.updateMCPServer":
++		if e.ComplexityRoot.Mutation.UpdateMCPServer == nil {
++			break
++		}
++
++		args, err := ec.field_Mutation_updateMCPServer_args(ctx, rawArgs)
++		if err != nil {
++			return 0, false
++		}
++
++		return e.ComplexityRoot.Mutation.UpdateMCPServer(childComplexity, args["name"].(string), args["input"].(model.MCPServerInput)), true
+ 	case "Mutation.updatePrompt":
+ 		if e.ComplexityRoot.Mutation.UpdatePrompt == nil {
+ 			break
+@@ -3111,6 +3255,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
+ 		}
+ 
+ 		return e.ComplexityRoot.Query.KnowledgeDocuments(childComplexity, args["filter"].(*model.KnowledgeFilter), args["withContent"].(bool)), true
++	case "Query.mcpServers":
++		if e.ComplexityRoot.Query.McpServers == nil {
++			break
++		}
++
++		return e.ComplexityRoot.Query.McpServers(childComplexity), true
+ 	case "Query.messageLogs":
+ 		if e.ComplexityRoot.Query.MessageLogs == nil {
+ 			break
+@@ -4546,6 +4696,8 @@ func (e *executableSchema) Exec(ctx context.Context) graphql.ResponseHandler {
+ 		ec.unmarshalInputCreateFlowTemplateInput,
+ 		ec.unmarshalInputCreateKnowledgeDocumentInput,
+ 		ec.unmarshalInputKnowledgeFilter,
++		ec.unmarshalInputMCPEnvVarInput,
++		ec.unmarshalInputMCPServerInput,
+ 		ec.unmarshalInputModelPriceInput,
+ 		ec.unmarshalInputReasoningConfigInput,
+ 		ec.unmarshalInputUpdateAPITokenInput,
+@@ -5188,6 +5340,50 @@ func (ec *executionContext) childFields_KnowledgeDocumentWithScore(ctx context.C
+ 	return nil, fmt.Errorf("no field named %q was found under type KnowledgeDocumentWithScore", field.Name)
+ }
+ 
++func (ec *executionContext) childFields_MCPEnvVar(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++	switch field.Name {
++	case "key":
++		return ec.fieldContext_MCPEnvVar_key(ctx, field)
++	case "value":
++		return ec.fieldContext_MCPEnvVar_value(ctx, field)
++	}
++	return nil, fmt.Errorf("no field named %q was found under type MCPEnvVar", field.Name)
++}
++
++func (ec *executionContext) childFields_MCPServer(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++	switch field.Name {
++	case "name":
++		return ec.fieldContext_MCPServer_name(ctx, field)
++	case "command":
++		return ec.fieldContext_MCPServer_command(ctx, field)
++	case "args":
++		return ec.fieldContext_MCPServer_args(ctx, field)
++	case "env":
++		return ec.fieldContext_MCPServer_env(ctx, field)
++	case "url":
++		return ec.fieldContext_MCPServer_url(ctx, field)
++	case "disabled":
++		return ec.fieldContext_MCPServer_disabled(ctx, field)
++	case "status":
++		return ec.fieldContext_MCPServer_status(ctx, field)
++	case "error":
++		return ec.fieldContext_MCPServer_error(ctx, field)
++	case "tools":
++		return ec.fieldContext_MCPServer_tools(ctx, field)
++	}
++	return nil, fmt.Errorf("no field named %q was found under type MCPServer", field.Name)
++}
++
++func (ec *executionContext) childFields_MCPTool(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++	switch field.Name {
++	case "name":
++		return ec.fieldContext_MCPTool_name(ctx, field)
++	case "description":
++		return ec.fieldContext_MCPTool_description(ctx, field)
++	}
++	return nil, fmt.Errorf("no field named %q was found under type MCPTool", field.Name)
++}
++
+ func (ec *executionContext) childFields_MessageLog(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+ 	switch field.Name {
+ 	case "id":
+@@ -6174,6 +6370,20 @@ func (ec *executionContext) field_Mutation_createKnowledgeDocument_args(ctx cont
+ 	return args, nil
+ }
+ 
++func (ec *executionContext) field_Mutation_createMCPServer_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
++	var err error
++	args := map[string]any{}
++	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "input",
++		func(ctx context.Context, v any) (model.MCPServerInput, error) {
++			return ec.unmarshalNMCPServerInput2pentagiᚋpkgᚋgraphᚋmodelᚐMCPServerInput(ctx, v)
++		})
++	if err != nil {
++		return nil, err
++	}
++	args["input"] = arg0
++	return args, nil
++}
++
+ func (ec *executionContext) field_Mutation_createPrompt_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+ 	var err error
+ 	args := map[string]any{}
+@@ -6318,6 +6528,20 @@ func (ec *executionContext) field_Mutation_deleteKnowledgeDocument_args(ctx cont
+ 	return args, nil
+ }
+ 
++func (ec *executionContext) field_Mutation_deleteMCPServer_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
++	var err error
++	args := map[string]any{}
++	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "name",
++		func(ctx context.Context, v any) (string, error) {
++			return ec.unmarshalNString2string(ctx, v)
++		})
++	if err != nil {
++		return nil, err
++	}
++	args["name"] = arg0
++	return args, nil
++}
++
+ func (ec *executionContext) field_Mutation_deletePrompt_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+ 	var err error
+ 	args := map[string]any{}
+@@ -6604,6 +6828,28 @@ func (ec *executionContext) field_Mutation_updateKnowledgeDocument_args(ctx cont
+ 	return args, nil
+ }
+ 
++func (ec *executionContext) field_Mutation_updateMCPServer_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
++	var err error
++	args := map[string]any{}
++	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "name",
++		func(ctx context.Context, v any) (string, error) {
++			return ec.unmarshalNString2string(ctx, v)
++		})
++	if err != nil {
++		return nil, err
++	}
++	args["name"] = arg0
++	arg1, err := graphql.ProcessArgField(ctx, rawArgs, "input",
++		func(ctx context.Context, v any) (model.MCPServerInput, error) {
++			return ec.unmarshalNMCPServerInput2pentagiᚋpkgᚋgraphᚋmodelᚐMCPServerInput(ctx, v)
++		})
++	if err != nil {
++		return nil, err
++	}
++	args["input"] = arg1
++	return args, nil
++}
++
+ func (ec *executionContext) field_Mutation_updatePrompt_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+ 	var err error
+ 	args := map[string]any{}
+@@ -12139,62 +12385,62 @@ func (ec *executionContext) fieldContext_KnowledgeDocumentWithScore_document(_ c
+ 	return fc, nil
+ }
+ 
+-func (ec *executionContext) _MessageLog_id(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++func (ec *executionContext) _MCPEnvVar_key(ctx context.Context, field graphql.CollectedField, obj *model.MCPEnvVar) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+ 		ec.OperationContext,
+ 		field,
+ 		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+-			return ec.fieldContext_MessageLog_id(ctx, field)
++			return ec.fieldContext_MCPEnvVar_key(ctx, field)
+ 		},
+ 		func(ctx context.Context) (any, error) {
+-			return obj.ID, nil
++			return obj.Key, nil
+ 		},
+ 		nil,
+-		func(ctx context.Context, selections ast.SelectionSet, v int64) graphql.Marshaler {
+-			return ec.marshalNID2int64(ctx, selections, v)
++		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
++			return ec.marshalNString2string(ctx, selections, v)
+ 		},
+ 		true,
+ 		true,
+ 	)
+ }
+-func (ec *executionContext) fieldContext_MessageLog_id(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+-	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type ID does not have child fields"))
++func (ec *executionContext) fieldContext_MCPEnvVar_key(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MCPEnvVar", field, false, false, errors.New("field of type String does not have child fields"))
+ }
+ 
+-func (ec *executionContext) _MessageLog_type(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++func (ec *executionContext) _MCPEnvVar_value(ctx context.Context, field graphql.CollectedField, obj *model.MCPEnvVar) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+ 		ec.OperationContext,
+ 		field,
+ 		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+-			return ec.fieldContext_MessageLog_type(ctx, field)
++			return ec.fieldContext_MCPEnvVar_value(ctx, field)
+ 		},
+ 		func(ctx context.Context) (any, error) {
+-			return obj.Type, nil
++			return obj.Value, nil
+ 		},
+ 		nil,
+-		func(ctx context.Context, selections ast.SelectionSet, v model.MessageLogType) graphql.Marshaler {
+-			return ec.marshalNMessageLogType2pentagiᚋpkgᚋgraphᚋmodelᚐMessageLogType(ctx, selections, v)
++		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
++			return ec.marshalNString2string(ctx, selections, v)
+ 		},
+ 		true,
+ 		true,
+ 	)
+ }
+-func (ec *executionContext) fieldContext_MessageLog_type(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+-	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type MessageLogType does not have child fields"))
++func (ec *executionContext) fieldContext_MCPEnvVar_value(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MCPEnvVar", field, false, false, errors.New("field of type String does not have child fields"))
+ }
+ 
+-func (ec *executionContext) _MessageLog_message(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++func (ec *executionContext) _MCPServer_name(ctx context.Context, field graphql.CollectedField, obj *model.MCPServer) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+ 		ec.OperationContext,
+ 		field,
+ 		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+-			return ec.fieldContext_MessageLog_message(ctx, field)
++			return ec.fieldContext_MCPServer_name(ctx, field)
+ 		},
+ 		func(ctx context.Context) (any, error) {
+-			return obj.Message, nil
++			return obj.Name, nil
+ 		},
+ 		nil,
+ 		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
+@@ -12204,204 +12450,521 @@ func (ec *executionContext) _MessageLog_message(ctx context.Context, field graph
+ 		true,
+ 	)
+ }
+-func (ec *executionContext) fieldContext_MessageLog_message(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+-	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type String does not have child fields"))
++func (ec *executionContext) fieldContext_MCPServer_name(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MCPServer", field, false, false, errors.New("field of type String does not have child fields"))
+ }
+ 
+-func (ec *executionContext) _MessageLog_thinking(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++func (ec *executionContext) _MCPServer_command(ctx context.Context, field graphql.CollectedField, obj *model.MCPServer) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+ 		ec.OperationContext,
+ 		field,
+ 		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+-			return ec.fieldContext_MessageLog_thinking(ctx, field)
++			return ec.fieldContext_MCPServer_command(ctx, field)
+ 		},
+ 		func(ctx context.Context) (any, error) {
+-			return obj.Thinking, nil
++			return obj.Command, nil
+ 		},
+ 		nil,
+-		func(ctx context.Context, selections ast.SelectionSet, v *string) graphql.Marshaler {
+-			return ec.marshalOString2ᚖstring(ctx, selections, v)
++		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
++			return ec.marshalNString2string(ctx, selections, v)
+ 		},
+ 		true,
+-		false,
++		true,
+ 	)
+ }
+-func (ec *executionContext) fieldContext_MessageLog_thinking(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+-	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type String does not have child fields"))
++func (ec *executionContext) fieldContext_MCPServer_command(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MCPServer", field, false, false, errors.New("field of type String does not have child fields"))
+ }
+ 
+-func (ec *executionContext) _MessageLog_result(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++func (ec *executionContext) _MCPServer_args(ctx context.Context, field graphql.CollectedField, obj *model.MCPServer) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+ 		ec.OperationContext,
+ 		field,
+ 		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+-			return ec.fieldContext_MessageLog_result(ctx, field)
++			return ec.fieldContext_MCPServer_args(ctx, field)
+ 		},
+ 		func(ctx context.Context) (any, error) {
+-			return obj.Result, nil
++			return obj.Args, nil
+ 		},
+ 		nil,
+-		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
+-			return ec.marshalNString2string(ctx, selections, v)
++		func(ctx context.Context, selections ast.SelectionSet, v []string) graphql.Marshaler {
++			return ec.marshalNString2ᚕstringᚄ(ctx, selections, v)
+ 		},
+ 		true,
+ 		true,
+ 	)
+ }
+-func (ec *executionContext) fieldContext_MessageLog_result(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+-	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type String does not have child fields"))
++func (ec *executionContext) fieldContext_MCPServer_args(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MCPServer", field, false, false, errors.New("field of type String does not have child fields"))
+ }
+ 
+-func (ec *executionContext) _MessageLog_resultFormat(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++func (ec *executionContext) _MCPServer_env(ctx context.Context, field graphql.CollectedField, obj *model.MCPServer) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+ 		ec.OperationContext,
+ 		field,
+ 		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+-			return ec.fieldContext_MessageLog_resultFormat(ctx, field)
++			return ec.fieldContext_MCPServer_env(ctx, field)
+ 		},
+ 		func(ctx context.Context) (any, error) {
+-			return obj.ResultFormat, nil
++			return obj.Env, nil
+ 		},
+ 		nil,
+-		func(ctx context.Context, selections ast.SelectionSet, v model.ResultFormat) graphql.Marshaler {
+-			return ec.marshalNResultFormat2pentagiᚋpkgᚋgraphᚋmodelᚐResultFormat(ctx, selections, v)
++		func(ctx context.Context, selections ast.SelectionSet, v []*model.MCPEnvVar) graphql.Marshaler {
++			return ec.marshalNMCPEnvVar2ᚕᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPEnvVarᚄ(ctx, selections, v)
+ 		},
+ 		true,
+ 		true,
+ 	)
+ }
+-func (ec *executionContext) fieldContext_MessageLog_resultFormat(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+-	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type ResultFormat does not have child fields"))
++func (ec *executionContext) fieldContext_MCPServer_env(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	fc = &graphql.FieldContext{
++		Object:     "MCPServer",
++		Field:      field,
++		IsMethod:   false,
++		IsResolver: false,
++		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.childFields_MCPEnvVar(ctx, field)
++		},
++	}
++	return fc, nil
+ }
+ 
+-func (ec *executionContext) _MessageLog_flowId(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++func (ec *executionContext) _MCPServer_url(ctx context.Context, field graphql.CollectedField, obj *model.MCPServer) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+ 		ec.OperationContext,
+ 		field,
+ 		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+-			return ec.fieldContext_MessageLog_flowId(ctx, field)
++			return ec.fieldContext_MCPServer_url(ctx, field)
+ 		},
+ 		func(ctx context.Context) (any, error) {
+-			return obj.FlowID, nil
++			return obj.URL, nil
+ 		},
+ 		nil,
+-		func(ctx context.Context, selections ast.SelectionSet, v int64) graphql.Marshaler {
+-			return ec.marshalNID2int64(ctx, selections, v)
++		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
++			return ec.marshalNString2string(ctx, selections, v)
+ 		},
+ 		true,
+ 		true,
+ 	)
+ }
+-func (ec *executionContext) fieldContext_MessageLog_flowId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+-	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type ID does not have child fields"))
++func (ec *executionContext) fieldContext_MCPServer_url(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MCPServer", field, false, false, errors.New("field of type String does not have child fields"))
+ }
+ 
+-func (ec *executionContext) _MessageLog_taskId(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++func (ec *executionContext) _MCPServer_disabled(ctx context.Context, field graphql.CollectedField, obj *model.MCPServer) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+ 		ec.OperationContext,
+ 		field,
+ 		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+-			return ec.fieldContext_MessageLog_taskId(ctx, field)
++			return ec.fieldContext_MCPServer_disabled(ctx, field)
+ 		},
+ 		func(ctx context.Context) (any, error) {
+-			return obj.TaskID, nil
++			return obj.Disabled, nil
+ 		},
+ 		nil,
+-		func(ctx context.Context, selections ast.SelectionSet, v *int64) graphql.Marshaler {
+-			return ec.marshalOID2ᚖint64(ctx, selections, v)
++		func(ctx context.Context, selections ast.SelectionSet, v bool) graphql.Marshaler {
++			return ec.marshalNBoolean2bool(ctx, selections, v)
+ 		},
+ 		true,
+-		false,
++		true,
+ 	)
+ }
+-func (ec *executionContext) fieldContext_MessageLog_taskId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+-	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type ID does not have child fields"))
++func (ec *executionContext) fieldContext_MCPServer_disabled(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MCPServer", field, false, false, errors.New("field of type Boolean does not have child fields"))
+ }
+ 
+-func (ec *executionContext) _MessageLog_subtaskId(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++func (ec *executionContext) _MCPServer_status(ctx context.Context, field graphql.CollectedField, obj *model.MCPServer) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+ 		ec.OperationContext,
+ 		field,
+ 		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+-			return ec.fieldContext_MessageLog_subtaskId(ctx, field)
++			return ec.fieldContext_MCPServer_status(ctx, field)
+ 		},
+ 		func(ctx context.Context) (any, error) {
+-			return obj.SubtaskID, nil
++			return obj.Status, nil
+ 		},
+ 		nil,
+-		func(ctx context.Context, selections ast.SelectionSet, v *int64) graphql.Marshaler {
+-			return ec.marshalOID2ᚖint64(ctx, selections, v)
++		func(ctx context.Context, selections ast.SelectionSet, v model.MCPServerStatus) graphql.Marshaler {
++			return ec.marshalNMCPServerStatus2pentagiᚋpkgᚋgraphᚋmodelᚐMCPServerStatus(ctx, selections, v)
+ 		},
+ 		true,
+-		false,
++		true,
+ 	)
+ }
+-func (ec *executionContext) fieldContext_MessageLog_subtaskId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+-	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type ID does not have child fields"))
++func (ec *executionContext) fieldContext_MCPServer_status(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MCPServer", field, false, false, errors.New("field of type MCPServerStatus does not have child fields"))
+ }
+ 
+-func (ec *executionContext) _MessageLog_createdAt(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++func (ec *executionContext) _MCPServer_error(ctx context.Context, field graphql.CollectedField, obj *model.MCPServer) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+ 		ec.OperationContext,
+ 		field,
+ 		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+-			return ec.fieldContext_MessageLog_createdAt(ctx, field)
++			return ec.fieldContext_MCPServer_error(ctx, field)
+ 		},
+ 		func(ctx context.Context) (any, error) {
+-			return obj.CreatedAt, nil
++			return obj.Error, nil
+ 		},
+ 		nil,
+-		func(ctx context.Context, selections ast.SelectionSet, v time.Time) graphql.Marshaler {
+-			return ec.marshalNTime2timeᚐTime(ctx, selections, v)
++		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
++			return ec.marshalNString2string(ctx, selections, v)
+ 		},
+ 		true,
+ 		true,
+ 	)
+ }
+-func (ec *executionContext) fieldContext_MessageLog_createdAt(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+-	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type Time does not have child fields"))
++func (ec *executionContext) fieldContext_MCPServer_error(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MCPServer", field, false, false, errors.New("field of type String does not have child fields"))
+ }
+ 
+-func (ec *executionContext) _ModelAgentsUsageStats_model(ctx context.Context, field graphql.CollectedField, obj *model.ModelAgentsUsageStats) (ret graphql.Marshaler) {
++func (ec *executionContext) _MCPServer_tools(ctx context.Context, field graphql.CollectedField, obj *model.MCPServer) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+ 		ec.OperationContext,
+ 		field,
+ 		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+-			return ec.fieldContext_ModelAgentsUsageStats_model(ctx, field)
++			return ec.fieldContext_MCPServer_tools(ctx, field)
+ 		},
+ 		func(ctx context.Context) (any, error) {
+-			return obj.Model, nil
++			return obj.Tools, nil
+ 		},
+ 		nil,
+-		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
+-			return ec.marshalNString2string(ctx, selections, v)
++		func(ctx context.Context, selections ast.SelectionSet, v []*model.MCPTool) graphql.Marshaler {
++			return ec.marshalNMCPTool2ᚕᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPToolᚄ(ctx, selections, v)
+ 		},
+ 		true,
+ 		true,
+ 	)
+ }
+-func (ec *executionContext) fieldContext_ModelAgentsUsageStats_model(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+-	return graphql.NewScalarFieldContext("ModelAgentsUsageStats", field, false, false, errors.New("field of type String does not have child fields"))
++func (ec *executionContext) fieldContext_MCPServer_tools(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	fc = &graphql.FieldContext{
++		Object:     "MCPServer",
++		Field:      field,
++		IsMethod:   false,
++		IsResolver: false,
++		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.childFields_MCPTool(ctx, field)
++		},
++	}
++	return fc, nil
+ }
+ 
+-func (ec *executionContext) _ModelAgentsUsageStats_provider(ctx context.Context, field graphql.CollectedField, obj *model.ModelAgentsUsageStats) (ret graphql.Marshaler) {
++func (ec *executionContext) _MCPTool_name(ctx context.Context, field graphql.CollectedField, obj *model.MCPTool) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+ 		ec.OperationContext,
+ 		field,
+ 		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+-			return ec.fieldContext_ModelAgentsUsageStats_provider(ctx, field)
++			return ec.fieldContext_MCPTool_name(ctx, field)
+ 		},
+ 		func(ctx context.Context) (any, error) {
+-			return obj.Provider, nil
++			return obj.Name, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
++			return ec.marshalNString2string(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_MCPTool_name(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MCPTool", field, false, false, errors.New("field of type String does not have child fields"))
++}
++
++func (ec *executionContext) _MCPTool_description(ctx context.Context, field graphql.CollectedField, obj *model.MCPTool) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_MCPTool_description(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.Description, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
++			return ec.marshalNString2string(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_MCPTool_description(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MCPTool", field, false, false, errors.New("field of type String does not have child fields"))
++}
++
++func (ec *executionContext) _MessageLog_id(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_MessageLog_id(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.ID, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v int64) graphql.Marshaler {
++			return ec.marshalNID2int64(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_MessageLog_id(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type ID does not have child fields"))
++}
++
++func (ec *executionContext) _MessageLog_type(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_MessageLog_type(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.Type, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v model.MessageLogType) graphql.Marshaler {
++			return ec.marshalNMessageLogType2pentagiᚋpkgᚋgraphᚋmodelᚐMessageLogType(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_MessageLog_type(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type MessageLogType does not have child fields"))
++}
++
++func (ec *executionContext) _MessageLog_message(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_MessageLog_message(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.Message, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
++			return ec.marshalNString2string(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_MessageLog_message(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type String does not have child fields"))
++}
++
++func (ec *executionContext) _MessageLog_thinking(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_MessageLog_thinking(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.Thinking, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v *string) graphql.Marshaler {
++			return ec.marshalOString2ᚖstring(ctx, selections, v)
++		},
++		true,
++		false,
++	)
++}
++func (ec *executionContext) fieldContext_MessageLog_thinking(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type String does not have child fields"))
++}
++
++func (ec *executionContext) _MessageLog_result(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_MessageLog_result(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.Result, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
++			return ec.marshalNString2string(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_MessageLog_result(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type String does not have child fields"))
++}
++
++func (ec *executionContext) _MessageLog_resultFormat(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_MessageLog_resultFormat(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.ResultFormat, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v model.ResultFormat) graphql.Marshaler {
++			return ec.marshalNResultFormat2pentagiᚋpkgᚋgraphᚋmodelᚐResultFormat(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_MessageLog_resultFormat(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type ResultFormat does not have child fields"))
++}
++
++func (ec *executionContext) _MessageLog_flowId(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_MessageLog_flowId(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.FlowID, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v int64) graphql.Marshaler {
++			return ec.marshalNID2int64(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_MessageLog_flowId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type ID does not have child fields"))
++}
++
++func (ec *executionContext) _MessageLog_taskId(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_MessageLog_taskId(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.TaskID, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v *int64) graphql.Marshaler {
++			return ec.marshalOID2ᚖint64(ctx, selections, v)
++		},
++		true,
++		false,
++	)
++}
++func (ec *executionContext) fieldContext_MessageLog_taskId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type ID does not have child fields"))
++}
++
++func (ec *executionContext) _MessageLog_subtaskId(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_MessageLog_subtaskId(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.SubtaskID, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v *int64) graphql.Marshaler {
++			return ec.marshalOID2ᚖint64(ctx, selections, v)
++		},
++		true,
++		false,
++	)
++}
++func (ec *executionContext) fieldContext_MessageLog_subtaskId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type ID does not have child fields"))
++}
++
++func (ec *executionContext) _MessageLog_createdAt(ctx context.Context, field graphql.CollectedField, obj *model.MessageLog) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_MessageLog_createdAt(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.CreatedAt, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v time.Time) graphql.Marshaler {
++			return ec.marshalNTime2timeᚐTime(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_MessageLog_createdAt(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("MessageLog", field, false, false, errors.New("field of type Time does not have child fields"))
++}
++
++func (ec *executionContext) _ModelAgentsUsageStats_model(ctx context.Context, field graphql.CollectedField, obj *model.ModelAgentsUsageStats) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_ModelAgentsUsageStats_model(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.Model, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
++			return ec.marshalNString2string(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_ModelAgentsUsageStats_model(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("ModelAgentsUsageStats", field, false, false, errors.New("field of type String does not have child fields"))
++}
++
++func (ec *executionContext) _ModelAgentsUsageStats_provider(ctx context.Context, field graphql.CollectedField, obj *model.ModelAgentsUsageStats) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_ModelAgentsUsageStats_provider(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.Provider, nil
+ 		},
+ 		nil,
+ 		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
+@@ -14411,6 +14974,138 @@ func (ec *executionContext) fieldContext_Mutation_anonymizeText(ctx context.Cont
+ 	return fc, nil
+ }
+ 
++func (ec *executionContext) _Mutation_createMCPServer(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Mutation_createMCPServer(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			fc := graphql.GetFieldContext(ctx)
++			return ec.Resolvers.Mutation().CreateMCPServer(ctx, fc.Args["input"].(model.MCPServerInput))
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v *model.MCPServer) graphql.Marshaler {
++			return ec.marshalNMCPServer2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPServer(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Mutation_createMCPServer(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	fc = &graphql.FieldContext{
++		Object:     "Mutation",
++		Field:      field,
++		IsMethod:   true,
++		IsResolver: true,
++		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.childFields_MCPServer(ctx, field)
++		},
++	}
++	defer func() {
++		if r := recover(); r != nil {
++			err = ec.Recover(ctx, r)
++			ec.Error(ctx, err)
++		}
++	}()
++	ctx = graphql.WithFieldContext(ctx, fc)
++	if fc.Args, err = ec.field_Mutation_createMCPServer_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
++		ec.Error(ctx, err)
++		return fc, err
++	}
++	return fc, nil
++}
++
++func (ec *executionContext) _Mutation_updateMCPServer(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Mutation_updateMCPServer(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			fc := graphql.GetFieldContext(ctx)
++			return ec.Resolvers.Mutation().UpdateMCPServer(ctx, fc.Args["name"].(string), fc.Args["input"].(model.MCPServerInput))
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v *model.MCPServer) graphql.Marshaler {
++			return ec.marshalNMCPServer2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPServer(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Mutation_updateMCPServer(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	fc = &graphql.FieldContext{
++		Object:     "Mutation",
++		Field:      field,
++		IsMethod:   true,
++		IsResolver: true,
++		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.childFields_MCPServer(ctx, field)
++		},
++	}
++	defer func() {
++		if r := recover(); r != nil {
++			err = ec.Recover(ctx, r)
++			ec.Error(ctx, err)
++		}
++	}()
++	ctx = graphql.WithFieldContext(ctx, fc)
++	if fc.Args, err = ec.field_Mutation_updateMCPServer_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
++		ec.Error(ctx, err)
++		return fc, err
++	}
++	return fc, nil
++}
++
++func (ec *executionContext) _Mutation_deleteMCPServer(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Mutation_deleteMCPServer(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			fc := graphql.GetFieldContext(ctx)
++			return ec.Resolvers.Mutation().DeleteMCPServer(ctx, fc.Args["name"].(string))
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v model.ResultType) graphql.Marshaler {
++			return ec.marshalNResultType2pentagiᚋpkgᚋgraphᚋmodelᚐResultType(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Mutation_deleteMCPServer(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	fc = &graphql.FieldContext{
++		Object:     "Mutation",
++		Field:      field,
++		IsMethod:   true,
++		IsResolver: true,
++		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return nil, errors.New("field of type ResultType does not have child fields")
++		},
++	}
++	defer func() {
++		if r := recover(); r != nil {
++			err = ec.Recover(ctx, r)
++			ec.Error(ctx, err)
++		}
++	}()
++	ctx = graphql.WithFieldContext(ctx, fc)
++	if fc.Args, err = ec.field_Mutation_deleteMCPServer_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
++		ec.Error(ctx, err)
++		return fc, err
++	}
++	return fc, nil
++}
++
+ func (ec *executionContext) _PromptValidationResult_result(ctx context.Context, field graphql.CollectedField, obj *model.PromptValidationResult) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+@@ -17841,6 +18536,38 @@ func (ec *executionContext) fieldContext_Query_searchKnowledge(ctx context.Conte
+ 	return fc, nil
+ }
+ 
++func (ec *executionContext) _Query_mcpServers(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Query_mcpServers(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return ec.Resolvers.Query().McpServers(ctx)
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v []*model.MCPServer) graphql.Marshaler {
++			return ec.marshalNMCPServer2ᚕᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPServerᚄ(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Query_mcpServers(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	fc = &graphql.FieldContext{
++		Object:     "Query",
++		Field:      field,
++		IsMethod:   true,
++		IsResolver: true,
++		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.childFields_MCPServer(ctx, field)
++		},
++	}
++	return fc, nil
++}
++
+ func (ec *executionContext) _Query___type(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+@@ -24116,14 +24843,116 @@ func (ec *executionContext) unmarshalInputCreateKnowledgeDocumentInput(ctx conte
+ 			if err != nil {
+ 				return it, err
+ 			}
+-			it.CodeLang = data
++			it.CodeLang = data
++		}
++	}
++	return it, nil
++}
++
++func (ec *executionContext) unmarshalInputKnowledgeFilter(ctx context.Context, obj any) (model.KnowledgeFilter, error) {
++	var it model.KnowledgeFilter
++	if obj == nil {
++		return it, nil
++	}
++
++	asMap := map[string]any{}
++	for k, v := range obj.(map[string]any) {
++		asMap[k] = v
++	}
++
++	fieldsInOrder := [...]string{"docTypes", "guideTypes", "answerTypes", "codeLangs", "flowId", "manual"}
++	for _, k := range fieldsInOrder {
++		v, ok := asMap[k]
++		if !ok {
++			continue
++		}
++		switch k {
++		case "docTypes":
++			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("docTypes"))
++			data, err := ec.unmarshalOKnowledgeDocType2ᚕpentagiᚋpkgᚋgraphᚋmodelᚐKnowledgeDocTypeᚄ(ctx, v)
++			if err != nil {
++				return it, err
++			}
++			it.DocTypes = data
++		case "guideTypes":
++			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("guideTypes"))
++			data, err := ec.unmarshalOKnowledgeGuideType2ᚕpentagiᚋpkgᚋgraphᚋmodelᚐKnowledgeGuideTypeᚄ(ctx, v)
++			if err != nil {
++				return it, err
++			}
++			it.GuideTypes = data
++		case "answerTypes":
++			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("answerTypes"))
++			data, err := ec.unmarshalOKnowledgeAnswerType2ᚕpentagiᚋpkgᚋgraphᚋmodelᚐKnowledgeAnswerTypeᚄ(ctx, v)
++			if err != nil {
++				return it, err
++			}
++			it.AnswerTypes = data
++		case "codeLangs":
++			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("codeLangs"))
++			data, err := ec.unmarshalOString2ᚕstringᚄ(ctx, v)
++			if err != nil {
++				return it, err
++			}
++			it.CodeLangs = data
++		case "flowId":
++			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("flowId"))
++			data, err := ec.unmarshalOID2ᚖint64(ctx, v)
++			if err != nil {
++				return it, err
++			}
++			it.FlowID = data
++		case "manual":
++			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("manual"))
++			data, err := ec.unmarshalOBoolean2ᚖbool(ctx, v)
++			if err != nil {
++				return it, err
++			}
++			it.Manual = data
++		}
++	}
++	return it, nil
++}
++
++func (ec *executionContext) unmarshalInputMCPEnvVarInput(ctx context.Context, obj any) (model.MCPEnvVarInput, error) {
++	var it model.MCPEnvVarInput
++	if obj == nil {
++		return it, nil
++	}
++
++	asMap := map[string]any{}
++	for k, v := range obj.(map[string]any) {
++		asMap[k] = v
++	}
++
++	fieldsInOrder := [...]string{"key", "value"}
++	for _, k := range fieldsInOrder {
++		v, ok := asMap[k]
++		if !ok {
++			continue
++		}
++		switch k {
++		case "key":
++			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("key"))
++			data, err := ec.unmarshalNString2string(ctx, v)
++			if err != nil {
++				return it, err
++			}
++			it.Key = data
++		case "value":
++			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("value"))
++			data, err := ec.unmarshalNString2string(ctx, v)
++			if err != nil {
++				return it, err
++			}
++			it.Value = data
+ 		}
+ 	}
+ 	return it, nil
+ }
+ 
+-func (ec *executionContext) unmarshalInputKnowledgeFilter(ctx context.Context, obj any) (model.KnowledgeFilter, error) {
+-	var it model.KnowledgeFilter
++func (ec *executionContext) unmarshalInputMCPServerInput(ctx context.Context, obj any) (model.MCPServerInput, error) {
++	var it model.MCPServerInput
+ 	if obj == nil {
+ 		return it, nil
+ 	}
+@@ -24133,55 +24962,55 @@ func (ec *executionContext) unmarshalInputKnowledgeFilter(ctx context.Context, o
+ 		asMap[k] = v
+ 	}
+ 
+-	fieldsInOrder := [...]string{"docTypes", "guideTypes", "answerTypes", "codeLangs", "flowId", "manual"}
++	fieldsInOrder := [...]string{"name", "command", "args", "env", "url", "disabled"}
+ 	for _, k := range fieldsInOrder {
+ 		v, ok := asMap[k]
+ 		if !ok {
+ 			continue
+ 		}
+ 		switch k {
+-		case "docTypes":
+-			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("docTypes"))
+-			data, err := ec.unmarshalOKnowledgeDocType2ᚕpentagiᚋpkgᚋgraphᚋmodelᚐKnowledgeDocTypeᚄ(ctx, v)
++		case "name":
++			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("name"))
++			data, err := ec.unmarshalNString2string(ctx, v)
+ 			if err != nil {
+ 				return it, err
+ 			}
+-			it.DocTypes = data
+-		case "guideTypes":
+-			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("guideTypes"))
+-			data, err := ec.unmarshalOKnowledgeGuideType2ᚕpentagiᚋpkgᚋgraphᚋmodelᚐKnowledgeGuideTypeᚄ(ctx, v)
++			it.Name = data
++		case "command":
++			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("command"))
++			data, err := ec.unmarshalNString2string(ctx, v)
+ 			if err != nil {
+ 				return it, err
+ 			}
+-			it.GuideTypes = data
+-		case "answerTypes":
+-			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("answerTypes"))
+-			data, err := ec.unmarshalOKnowledgeAnswerType2ᚕpentagiᚋpkgᚋgraphᚋmodelᚐKnowledgeAnswerTypeᚄ(ctx, v)
++			it.Command = data
++		case "args":
++			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("args"))
++			data, err := ec.unmarshalOString2ᚕstringᚄ(ctx, v)
+ 			if err != nil {
+ 				return it, err
+ 			}
+-			it.AnswerTypes = data
+-		case "codeLangs":
+-			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("codeLangs"))
+-			data, err := ec.unmarshalOString2ᚕstringᚄ(ctx, v)
++			it.Args = data
++		case "env":
++			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("env"))
++			data, err := ec.unmarshalOMCPEnvVarInput2ᚕᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPEnvVarInputᚄ(ctx, v)
+ 			if err != nil {
+ 				return it, err
+ 			}
+-			it.CodeLangs = data
+-		case "flowId":
+-			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("flowId"))
+-			data, err := ec.unmarshalOID2ᚖint64(ctx, v)
++			it.Env = data
++		case "url":
++			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("url"))
++			data, err := ec.unmarshalOString2ᚖstring(ctx, v)
+ 			if err != nil {
+ 				return it, err
+ 			}
+-			it.FlowID = data
+-		case "manual":
+-			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("manual"))
++			it.URL = data
++		case "disabled":
++			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("disabled"))
+ 			data, err := ec.unmarshalOBoolean2ᚖbool(ctx, v)
+ 			if err != nil {
+ 				return it, err
+ 			}
+-			it.Manual = data
++			it.Disabled = data
+ 		}
+ 	}
+ 	return it, nil
+@@ -25989,8 +26818,230 @@ func (ec *executionContext) _FlowTemplate(ctx context.Context, sel ast.Selection
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
+-		case "updatedAt":
+-			out.Values[i] = ec._FlowTemplate_updatedAt(ctx, field, obj)
++		case "updatedAt":
++			out.Values[i] = ec._FlowTemplate_updatedAt(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		default:
++			panic("unknown field " + strconv.Quote(field.Name))
++		}
++	}
++	out.Dispatch(ctx)
++	if out.Invalids > 0 {
++		return graphql.Null
++	}
++
++	atomic.AddInt32(&ec.Deferred, int32(min(len(deferred), math.MaxInt32)))
++
++	for label, dfs := range deferred {
++		ec.ProcessDeferredGroup(graphql.DeferredGroup{
++			Label:    label,
++			Path:     graphql.GetPath(ctx),
++			FieldSet: dfs,
++			Context:  ctx,
++		})
++	}
++
++	return out
++}
++
++var flowsStatsImplementors = []string{"FlowsStats"}
++
++func (ec *executionContext) _FlowsStats(ctx context.Context, sel ast.SelectionSet, obj *model.FlowsStats) graphql.Marshaler {
++	fields := graphql.CollectFields(ec.OperationContext, sel, flowsStatsImplementors)
++
++	out := graphql.NewFieldSet(fields)
++	deferred := make(map[string]*graphql.FieldSet)
++	for i, field := range fields {
++		switch field.Name {
++		case "__typename":
++			out.Values[i] = graphql.MarshalString("FlowsStats")
++		case "totalFlowsCount":
++			out.Values[i] = ec._FlowsStats_totalFlowsCount(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "totalTasksCount":
++			out.Values[i] = ec._FlowsStats_totalTasksCount(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "totalSubtasksCount":
++			out.Values[i] = ec._FlowsStats_totalSubtasksCount(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "totalAssistantsCount":
++			out.Values[i] = ec._FlowsStats_totalAssistantsCount(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		default:
++			panic("unknown field " + strconv.Quote(field.Name))
++		}
++	}
++	out.Dispatch(ctx)
++	if out.Invalids > 0 {
++		return graphql.Null
++	}
++
++	atomic.AddInt32(&ec.Deferred, int32(min(len(deferred), math.MaxInt32)))
++
++	for label, dfs := range deferred {
++		ec.ProcessDeferredGroup(graphql.DeferredGroup{
++			Label:    label,
++			Path:     graphql.GetPath(ctx),
++			FieldSet: dfs,
++			Context:  ctx,
++		})
++	}
++
++	return out
++}
++
++var functionToolcallsStatsImplementors = []string{"FunctionToolcallsStats"}
++
++func (ec *executionContext) _FunctionToolcallsStats(ctx context.Context, sel ast.SelectionSet, obj *model.FunctionToolcallsStats) graphql.Marshaler {
++	fields := graphql.CollectFields(ec.OperationContext, sel, functionToolcallsStatsImplementors)
++
++	out := graphql.NewFieldSet(fields)
++	deferred := make(map[string]*graphql.FieldSet)
++	for i, field := range fields {
++		switch field.Name {
++		case "__typename":
++			out.Values[i] = graphql.MarshalString("FunctionToolcallsStats")
++		case "functionName":
++			out.Values[i] = ec._FunctionToolcallsStats_functionName(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "isAgent":
++			out.Values[i] = ec._FunctionToolcallsStats_isAgent(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "totalCount":
++			out.Values[i] = ec._FunctionToolcallsStats_totalCount(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "totalDurationSeconds":
++			out.Values[i] = ec._FunctionToolcallsStats_totalDurationSeconds(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "avgDurationSeconds":
++			out.Values[i] = ec._FunctionToolcallsStats_avgDurationSeconds(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		default:
++			panic("unknown field " + strconv.Quote(field.Name))
++		}
++	}
++	out.Dispatch(ctx)
++	if out.Invalids > 0 {
++		return graphql.Null
++	}
++
++	atomic.AddInt32(&ec.Deferred, int32(min(len(deferred), math.MaxInt32)))
++
++	for label, dfs := range deferred {
++		ec.ProcessDeferredGroup(graphql.DeferredGroup{
++			Label:    label,
++			Path:     graphql.GetPath(ctx),
++			FieldSet: dfs,
++			Context:  ctx,
++		})
++	}
++
++	return out
++}
++
++var knowledgeDocumentImplementors = []string{"KnowledgeDocument"}
++
++func (ec *executionContext) _KnowledgeDocument(ctx context.Context, sel ast.SelectionSet, obj *model.KnowledgeDocument) graphql.Marshaler {
++	fields := graphql.CollectFields(ec.OperationContext, sel, knowledgeDocumentImplementors)
++
++	out := graphql.NewFieldSet(fields)
++	deferred := make(map[string]*graphql.FieldSet)
++	for i, field := range fields {
++		switch field.Name {
++		case "__typename":
++			out.Values[i] = graphql.MarshalString("KnowledgeDocument")
++		case "id":
++			out.Values[i] = ec._KnowledgeDocument_id(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "docType":
++			out.Values[i] = ec._KnowledgeDocument_docType(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "content":
++			out.Values[i] = ec._KnowledgeDocument_content(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "question":
++			out.Values[i] = ec._KnowledgeDocument_question(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "description":
++			out.Values[i] = ec._KnowledgeDocument_description(ctx, field, obj)
++			if out.Values[i] == graphql.RequiredNull {
++				out.Invalids++
++			}
++		case "userId":
++			out.Values[i] = ec._KnowledgeDocument_userId(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "flowId":
++			out.Values[i] = ec._KnowledgeDocument_flowId(ctx, field, obj)
++			if out.Values[i] == graphql.RequiredNull {
++				out.Invalids++
++			}
++		case "taskId":
++			out.Values[i] = ec._KnowledgeDocument_taskId(ctx, field, obj)
++			if out.Values[i] == graphql.RequiredNull {
++				out.Invalids++
++			}
++		case "subtaskId":
++			out.Values[i] = ec._KnowledgeDocument_subtaskId(ctx, field, obj)
++			if out.Values[i] == graphql.RequiredNull {
++				out.Invalids++
++			}
++		case "guideType":
++			out.Values[i] = ec._KnowledgeDocument_guideType(ctx, field, obj)
++			if out.Values[i] == graphql.RequiredNull {
++				out.Invalids++
++			}
++		case "answerType":
++			out.Values[i] = ec._KnowledgeDocument_answerType(ctx, field, obj)
++			if out.Values[i] == graphql.RequiredNull {
++				out.Invalids++
++			}
++		case "codeLang":
++			out.Values[i] = ec._KnowledgeDocument_codeLang(ctx, field, obj)
++			if out.Values[i] == graphql.RequiredNull {
++				out.Invalids++
++			}
++		case "partSize":
++			out.Values[i] = ec._KnowledgeDocument_partSize(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "totalSize":
++			out.Values[i] = ec._KnowledgeDocument_totalSize(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "manual":
++			out.Values[i] = ec._KnowledgeDocument_manual(ctx, field, obj)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
+@@ -26017,34 +27068,24 @@ func (ec *executionContext) _FlowTemplate(ctx context.Context, sel ast.Selection
+ 	return out
+ }
+ 
+-var flowsStatsImplementors = []string{"FlowsStats"}
++var knowledgeDocumentWithScoreImplementors = []string{"KnowledgeDocumentWithScore"}
+ 
+-func (ec *executionContext) _FlowsStats(ctx context.Context, sel ast.SelectionSet, obj *model.FlowsStats) graphql.Marshaler {
+-	fields := graphql.CollectFields(ec.OperationContext, sel, flowsStatsImplementors)
++func (ec *executionContext) _KnowledgeDocumentWithScore(ctx context.Context, sel ast.SelectionSet, obj *model.KnowledgeDocumentWithScore) graphql.Marshaler {
++	fields := graphql.CollectFields(ec.OperationContext, sel, knowledgeDocumentWithScoreImplementors)
+ 
+ 	out := graphql.NewFieldSet(fields)
+ 	deferred := make(map[string]*graphql.FieldSet)
+ 	for i, field := range fields {
+ 		switch field.Name {
+ 		case "__typename":
+-			out.Values[i] = graphql.MarshalString("FlowsStats")
+-		case "totalFlowsCount":
+-			out.Values[i] = ec._FlowsStats_totalFlowsCount(ctx, field, obj)
+-			if out.Values[i] == graphql.Null {
+-				out.Invalids++
+-			}
+-		case "totalTasksCount":
+-			out.Values[i] = ec._FlowsStats_totalTasksCount(ctx, field, obj)
+-			if out.Values[i] == graphql.Null {
+-				out.Invalids++
+-			}
+-		case "totalSubtasksCount":
+-			out.Values[i] = ec._FlowsStats_totalSubtasksCount(ctx, field, obj)
++			out.Values[i] = graphql.MarshalString("KnowledgeDocumentWithScore")
++		case "score":
++			out.Values[i] = ec._KnowledgeDocumentWithScore_score(ctx, field, obj)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
+-		case "totalAssistantsCount":
+-			out.Values[i] = ec._FlowsStats_totalAssistantsCount(ctx, field, obj)
++		case "document":
++			out.Values[i] = ec._KnowledgeDocumentWithScore_document(ctx, field, obj)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
+@@ -26071,39 +27112,24 @@ func (ec *executionContext) _FlowsStats(ctx context.Context, sel ast.SelectionSe
+ 	return out
+ }
+ 
+-var functionToolcallsStatsImplementors = []string{"FunctionToolcallsStats"}
++var mCPEnvVarImplementors = []string{"MCPEnvVar"}
+ 
+-func (ec *executionContext) _FunctionToolcallsStats(ctx context.Context, sel ast.SelectionSet, obj *model.FunctionToolcallsStats) graphql.Marshaler {
+-	fields := graphql.CollectFields(ec.OperationContext, sel, functionToolcallsStatsImplementors)
++func (ec *executionContext) _MCPEnvVar(ctx context.Context, sel ast.SelectionSet, obj *model.MCPEnvVar) graphql.Marshaler {
++	fields := graphql.CollectFields(ec.OperationContext, sel, mCPEnvVarImplementors)
+ 
+ 	out := graphql.NewFieldSet(fields)
+ 	deferred := make(map[string]*graphql.FieldSet)
+ 	for i, field := range fields {
+ 		switch field.Name {
+ 		case "__typename":
+-			out.Values[i] = graphql.MarshalString("FunctionToolcallsStats")
+-		case "functionName":
+-			out.Values[i] = ec._FunctionToolcallsStats_functionName(ctx, field, obj)
+-			if out.Values[i] == graphql.Null {
+-				out.Invalids++
+-			}
+-		case "isAgent":
+-			out.Values[i] = ec._FunctionToolcallsStats_isAgent(ctx, field, obj)
+-			if out.Values[i] == graphql.Null {
+-				out.Invalids++
+-			}
+-		case "totalCount":
+-			out.Values[i] = ec._FunctionToolcallsStats_totalCount(ctx, field, obj)
++			out.Values[i] = graphql.MarshalString("MCPEnvVar")
++		case "key":
++			out.Values[i] = ec._MCPEnvVar_key(ctx, field, obj)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
+-		case "totalDurationSeconds":
+-			out.Values[i] = ec._FunctionToolcallsStats_totalDurationSeconds(ctx, field, obj)
+-			if out.Values[i] == graphql.Null {
+-				out.Invalids++
+-			}
+-		case "avgDurationSeconds":
+-			out.Values[i] = ec._FunctionToolcallsStats_avgDurationSeconds(ctx, field, obj)
++		case "value":
++			out.Values[i] = ec._MCPEnvVar_value(ctx, field, obj)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
+@@ -26130,89 +27156,59 @@ func (ec *executionContext) _FunctionToolcallsStats(ctx context.Context, sel ast
+ 	return out
+ }
+ 
+-var knowledgeDocumentImplementors = []string{"KnowledgeDocument"}
++var mCPServerImplementors = []string{"MCPServer"}
+ 
+-func (ec *executionContext) _KnowledgeDocument(ctx context.Context, sel ast.SelectionSet, obj *model.KnowledgeDocument) graphql.Marshaler {
+-	fields := graphql.CollectFields(ec.OperationContext, sel, knowledgeDocumentImplementors)
++func (ec *executionContext) _MCPServer(ctx context.Context, sel ast.SelectionSet, obj *model.MCPServer) graphql.Marshaler {
++	fields := graphql.CollectFields(ec.OperationContext, sel, mCPServerImplementors)
+ 
+ 	out := graphql.NewFieldSet(fields)
+ 	deferred := make(map[string]*graphql.FieldSet)
+ 	for i, field := range fields {
+ 		switch field.Name {
+ 		case "__typename":
+-			out.Values[i] = graphql.MarshalString("KnowledgeDocument")
+-		case "id":
+-			out.Values[i] = ec._KnowledgeDocument_id(ctx, field, obj)
++			out.Values[i] = graphql.MarshalString("MCPServer")
++		case "name":
++			out.Values[i] = ec._MCPServer_name(ctx, field, obj)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
+-		case "docType":
+-			out.Values[i] = ec._KnowledgeDocument_docType(ctx, field, obj)
++		case "command":
++			out.Values[i] = ec._MCPServer_command(ctx, field, obj)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
+-		case "content":
+-			out.Values[i] = ec._KnowledgeDocument_content(ctx, field, obj)
++		case "args":
++			out.Values[i] = ec._MCPServer_args(ctx, field, obj)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
+-		case "question":
+-			out.Values[i] = ec._KnowledgeDocument_question(ctx, field, obj)
++		case "env":
++			out.Values[i] = ec._MCPServer_env(ctx, field, obj)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
+-		case "description":
+-			out.Values[i] = ec._KnowledgeDocument_description(ctx, field, obj)
+-			if out.Values[i] == graphql.RequiredNull {
+-				out.Invalids++
+-			}
+-		case "userId":
+-			out.Values[i] = ec._KnowledgeDocument_userId(ctx, field, obj)
++		case "url":
++			out.Values[i] = ec._MCPServer_url(ctx, field, obj)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
+-		case "flowId":
+-			out.Values[i] = ec._KnowledgeDocument_flowId(ctx, field, obj)
+-			if out.Values[i] == graphql.RequiredNull {
+-				out.Invalids++
+-			}
+-		case "taskId":
+-			out.Values[i] = ec._KnowledgeDocument_taskId(ctx, field, obj)
+-			if out.Values[i] == graphql.RequiredNull {
+-				out.Invalids++
+-			}
+-		case "subtaskId":
+-			out.Values[i] = ec._KnowledgeDocument_subtaskId(ctx, field, obj)
+-			if out.Values[i] == graphql.RequiredNull {
+-				out.Invalids++
+-			}
+-		case "guideType":
+-			out.Values[i] = ec._KnowledgeDocument_guideType(ctx, field, obj)
+-			if out.Values[i] == graphql.RequiredNull {
+-				out.Invalids++
+-			}
+-		case "answerType":
+-			out.Values[i] = ec._KnowledgeDocument_answerType(ctx, field, obj)
+-			if out.Values[i] == graphql.RequiredNull {
+-				out.Invalids++
+-			}
+-		case "codeLang":
+-			out.Values[i] = ec._KnowledgeDocument_codeLang(ctx, field, obj)
+-			if out.Values[i] == graphql.RequiredNull {
++		case "disabled":
++			out.Values[i] = ec._MCPServer_disabled(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
+-		case "partSize":
+-			out.Values[i] = ec._KnowledgeDocument_partSize(ctx, field, obj)
++		case "status":
++			out.Values[i] = ec._MCPServer_status(ctx, field, obj)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
+-		case "totalSize":
+-			out.Values[i] = ec._KnowledgeDocument_totalSize(ctx, field, obj)
++		case "error":
++			out.Values[i] = ec._MCPServer_error(ctx, field, obj)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
+-		case "manual":
+-			out.Values[i] = ec._KnowledgeDocument_manual(ctx, field, obj)
++		case "tools":
++			out.Values[i] = ec._MCPServer_tools(ctx, field, obj)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
+@@ -26239,24 +27235,24 @@ func (ec *executionContext) _KnowledgeDocument(ctx context.Context, sel ast.Sele
+ 	return out
+ }
+ 
+-var knowledgeDocumentWithScoreImplementors = []string{"KnowledgeDocumentWithScore"}
++var mCPToolImplementors = []string{"MCPTool"}
+ 
+-func (ec *executionContext) _KnowledgeDocumentWithScore(ctx context.Context, sel ast.SelectionSet, obj *model.KnowledgeDocumentWithScore) graphql.Marshaler {
+-	fields := graphql.CollectFields(ec.OperationContext, sel, knowledgeDocumentWithScoreImplementors)
++func (ec *executionContext) _MCPTool(ctx context.Context, sel ast.SelectionSet, obj *model.MCPTool) graphql.Marshaler {
++	fields := graphql.CollectFields(ec.OperationContext, sel, mCPToolImplementors)
+ 
+ 	out := graphql.NewFieldSet(fields)
+ 	deferred := make(map[string]*graphql.FieldSet)
+ 	for i, field := range fields {
+ 		switch field.Name {
+ 		case "__typename":
+-			out.Values[i] = graphql.MarshalString("KnowledgeDocumentWithScore")
+-		case "score":
+-			out.Values[i] = ec._KnowledgeDocumentWithScore_score(ctx, field, obj)
++			out.Values[i] = graphql.MarshalString("MCPTool")
++		case "name":
++			out.Values[i] = ec._MCPTool_name(ctx, field, obj)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
+-		case "document":
+-			out.Values[i] = ec._KnowledgeDocumentWithScore_document(ctx, field, obj)
++		case "description":
++			out.Values[i] = ec._MCPTool_description(ctx, field, obj)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
+@@ -26910,6 +27906,27 @@ func (ec *executionContext) _Mutation(ctx context.Context, sel ast.SelectionSet)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
++		case "createMCPServer":
++			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
++				return ec._Mutation_createMCPServer(ctx, field)
++			})
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "updateMCPServer":
++			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
++				return ec._Mutation_updateMCPServer(ctx, field)
++			})
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "deleteMCPServer":
++			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
++				return ec._Mutation_deleteMCPServer(ctx, field)
++			})
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
+ 		default:
+ 			panic("unknown field " + strconv.Quote(field.Name))
+ 		}
+@@ -28525,6 +29542,28 @@ func (ec *executionContext) _Query(ctx context.Context, sel ast.SelectionSet) gr
+ 					func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
+ 			}
+ 
++			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return rrm(innerCtx) })
++		case "mcpServers":
++			field := field
++
++			innerFunc := func(ctx context.Context, fs *graphql.FieldSet) (res graphql.Marshaler) {
++				defer func() {
++					if r := recover(); r != nil {
++						ec.Error(ctx, ec.Recover(ctx, r))
++					}
++				}()
++				res = ec._Query_mcpServers(ctx, field)
++				if res == graphql.Null {
++					atomic.AddUint32(&fs.Invalids, 1)
++				}
++				return res
++			}
++
++			rrm := func(ctx context.Context) graphql.Marshaler {
++				return ec.OperationContext.RootResolverMiddleware(ctx,
++					func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
++			}
++
+ 			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return rrm(innerCtx) })
+ 		case "__type":
+ 			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
+@@ -31138,6 +32177,108 @@ func (ec *executionContext) marshalNKnowledgeGuideType2pentagiᚋpkgᚋgraphᚋm
+ 	return v
+ }
+ 
++func (ec *executionContext) marshalNMCPEnvVar2ᚕᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPEnvVarᚄ(ctx context.Context, sel ast.SelectionSet, v []*model.MCPEnvVar) graphql.Marshaler {
++	ret := graphql.MarshalSliceConcurrently(ctx, len(v), 0, false, func(ctx context.Context, i int) graphql.Marshaler {
++		fc := graphql.GetFieldContext(ctx)
++		fc.Result = &v[i]
++		return ec.marshalNMCPEnvVar2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPEnvVar(ctx, sel, v[i])
++	})
++
++	for _, e := range ret {
++		if e == graphql.Null {
++			return graphql.Null
++		}
++	}
++
++	return ret
++}
++
++func (ec *executionContext) marshalNMCPEnvVar2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPEnvVar(ctx context.Context, sel ast.SelectionSet, v *model.MCPEnvVar) graphql.Marshaler {
++	if v == nil {
++		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
++			graphql.AddErrorf(ctx, "the requested element is null which the schema does not allow")
++		}
++		return graphql.Null
++	}
++	return ec._MCPEnvVar(ctx, sel, v)
++}
++
++func (ec *executionContext) unmarshalNMCPEnvVarInput2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPEnvVarInput(ctx context.Context, v any) (*model.MCPEnvVarInput, error) {
++	res, err := ec.unmarshalInputMCPEnvVarInput(ctx, v)
++	return &res, graphql.ErrorOnPath(ctx, err)
++}
++
++func (ec *executionContext) marshalNMCPServer2pentagiᚋpkgᚋgraphᚋmodelᚐMCPServer(ctx context.Context, sel ast.SelectionSet, v model.MCPServer) graphql.Marshaler {
++	return ec._MCPServer(ctx, sel, &v)
++}
++
++func (ec *executionContext) marshalNMCPServer2ᚕᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPServerᚄ(ctx context.Context, sel ast.SelectionSet, v []*model.MCPServer) graphql.Marshaler {
++	ret := graphql.MarshalSliceConcurrently(ctx, len(v), 0, false, func(ctx context.Context, i int) graphql.Marshaler {
++		fc := graphql.GetFieldContext(ctx)
++		fc.Result = &v[i]
++		return ec.marshalNMCPServer2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPServer(ctx, sel, v[i])
++	})
++
++	for _, e := range ret {
++		if e == graphql.Null {
++			return graphql.Null
++		}
++	}
++
++	return ret
++}
++
++func (ec *executionContext) marshalNMCPServer2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPServer(ctx context.Context, sel ast.SelectionSet, v *model.MCPServer) graphql.Marshaler {
++	if v == nil {
++		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
++			graphql.AddErrorf(ctx, "the requested element is null which the schema does not allow")
++		}
++		return graphql.Null
++	}
++	return ec._MCPServer(ctx, sel, v)
++}
++
++func (ec *executionContext) unmarshalNMCPServerInput2pentagiᚋpkgᚋgraphᚋmodelᚐMCPServerInput(ctx context.Context, v any) (model.MCPServerInput, error) {
++	res, err := ec.unmarshalInputMCPServerInput(ctx, v)
++	return res, graphql.ErrorOnPath(ctx, err)
++}
++
++func (ec *executionContext) unmarshalNMCPServerStatus2pentagiᚋpkgᚋgraphᚋmodelᚐMCPServerStatus(ctx context.Context, v any) (model.MCPServerStatus, error) {
++	var res model.MCPServerStatus
++	err := res.UnmarshalGQL(v)
++	return res, graphql.ErrorOnPath(ctx, err)
++}
++
++func (ec *executionContext) marshalNMCPServerStatus2pentagiᚋpkgᚋgraphᚋmodelᚐMCPServerStatus(ctx context.Context, sel ast.SelectionSet, v model.MCPServerStatus) graphql.Marshaler {
++	return v
++}
++
++func (ec *executionContext) marshalNMCPTool2ᚕᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPToolᚄ(ctx context.Context, sel ast.SelectionSet, v []*model.MCPTool) graphql.Marshaler {
++	ret := graphql.MarshalSliceConcurrently(ctx, len(v), 0, false, func(ctx context.Context, i int) graphql.Marshaler {
++		fc := graphql.GetFieldContext(ctx)
++		fc.Result = &v[i]
++		return ec.marshalNMCPTool2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPTool(ctx, sel, v[i])
++	})
++
++	for _, e := range ret {
++		if e == graphql.Null {
++			return graphql.Null
++		}
++	}
++
++	return ret
++}
++
++func (ec *executionContext) marshalNMCPTool2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPTool(ctx context.Context, sel ast.SelectionSet, v *model.MCPTool) graphql.Marshaler {
++	if v == nil {
++		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
++			graphql.AddErrorf(ctx, "the requested element is null which the schema does not allow")
++		}
++		return graphql.Null
++	}
++	return ec._MCPTool(ctx, sel, v)
++}
++
+ func (ec *executionContext) marshalNMessageLog2pentagiᚋpkgᚋgraphᚋmodelᚐMessageLog(ctx context.Context, sel ast.SelectionSet, v model.MessageLog) graphql.Marshaler {
+ 	return ec._MessageLog(ctx, sel, &v)
+ }
+@@ -32420,6 +33561,24 @@ func (ec *executionContext) marshalOKnowledgeGuideType2ᚖpentagiᚋpkgᚋgraph
+ 	return v
+ }
+ 
++func (ec *executionContext) unmarshalOMCPEnvVarInput2ᚕᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPEnvVarInputᚄ(ctx context.Context, v any) ([]*model.MCPEnvVarInput, error) {
++	if v == nil {
++		return nil, nil
++	}
++	var vSlice []any
++	vSlice = graphql.CoerceList(v)
++	var err error
++	res := make([]*model.MCPEnvVarInput, len(vSlice))
++	for i := range vSlice {
++		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithIndex(i))
++		res[i], err = ec.unmarshalNMCPEnvVarInput2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐMCPEnvVarInput(ctx, vSlice[i])
++		if err != nil {
++			return nil, err
++		}
++	}
++	return res, nil
++}
++
+ func (ec *executionContext) unmarshalOMap2map(ctx context.Context, v any) (map[string]any, error) {
+ 	if v == nil {
+ 		return nil, nil
+diff --git a/backend/pkg/graph/mcp.go b/backend/pkg/graph/mcp.go
+new file mode 100644
+index 0000000..46efe32
+--- /dev/null
++++ b/backend/pkg/graph/mcp.go
+@@ -0,0 +1,102 @@
++package graph
++
++import (
++	"context"
++	"fmt"
++	"strings"
++
++	"pentagi/pkg/graph/model"
++	"pentagi/pkg/mcp"
++)
++
++// mcpPrivilege gates every MCP management operation. MCP servers run as backend
++// subprocesses and their env may carry credentials, so management is restricted
++// to settings administrators rather than any authenticated user.
++const mcpPrivilege = "settings.admin"
++
++// mcpManager returns the process-wide MCP manager, built from the server config.
++// The first caller in the process (an executor or this resolver) settles its
++// parameters; both derive them from the same config, so the instance is shared.
++func (r *Resolver) mcpManager(ctx context.Context) *mcp.Manager {
++	return mcp.Global(ctx, mcp.Params{
++		Enabled:    r.Config.MCPEnabled,
++		Inline:     r.Config.MCPServers,
++		ConfigPath: r.Config.MCPServersConfigPath,
++		StorePath:  r.Config.MCPStorePath(),
++		Timeout:    r.Config.MCPCallTimeoutDuration(),
++	})
++}
++
++func mcpViewToModel(v mcp.ServerView) *model.MCPServer {
++	env := make([]*model.MCPEnvVar, 0, len(v.Env))
++	for k, val := range v.Env {
++		env = append(env, &model.MCPEnvVar{Key: k, Value: val})
++	}
++	tools := make([]*model.MCPTool, 0, len(v.Tools))
++	for _, t := range v.Tools {
++		tools = append(tools, &model.MCPTool{Name: t.Name, Description: t.Description})
++	}
++	args := v.Args
++	if args == nil {
++		args = []string{}
++	}
++	return &model.MCPServer{
++		Name:     v.Name,
++		Command:  v.Command,
++		Args:     args,
++		Env:      env,
++		URL:      v.URL,
++		Disabled: v.Disabled,
++		Status:   model.MCPServerStatus(v.Status),
++		Error:    v.Error,
++		Tools:    tools,
++	}
++}
++
++// mcpInputToConfig validates a management input and turns it into a server config.
++func mcpInputToConfig(input model.MCPServerInput) (string, mcp.ServerConfig, error) {
++	name := strings.TrimSpace(input.Name)
++	if name == "" {
++		return "", mcp.ServerConfig{}, fmt.Errorf("server name is required")
++	}
++	command := strings.TrimSpace(input.Command)
++	url := ""
++	if input.URL != nil {
++		url = strings.TrimSpace(*input.URL)
++	}
++	if command == "" && url == "" {
++		return "", mcp.ServerConfig{}, fmt.Errorf("a stdio command is required")
++	}
++
++	env := map[string]string{}
++	for _, e := range input.Env {
++		key := strings.TrimSpace(e.Key)
++		if key == "" {
++			continue
++		}
++		env[key] = e.Value
++	}
++
++	disabled := false
++	if input.Disabled != nil {
++		disabled = *input.Disabled
++	}
++
++	return name, mcp.ServerConfig{
++		Command:  command,
++		Args:     input.Args,
++		Env:      env,
++		URL:      url,
++		Disabled: disabled,
++	}, nil
++}
++
++// mcpServerView returns the management view for one server by name, or nil.
++func mcpServerView(mgr *mcp.Manager, name string) *model.MCPServer {
++	for _, v := range mgr.List() {
++		if v.Name == name {
++			return mcpViewToModel(v)
++		}
++	}
++	return nil
++}
+diff --git a/backend/pkg/graph/model/models_gen.go b/backend/pkg/graph/model/models_gen.go
+index 78ed8dd..a7b8b2a 100644
+--- a/backend/pkg/graph/model/models_gen.go
++++ b/backend/pkg/graph/model/models_gen.go
+@@ -302,6 +302,42 @@ type KnowledgeFilter struct {
+ 	Manual      *bool                 `json:"manual,omitempty"`
+ }
+ 
++type MCPEnvVar struct {
++	Key   string `json:"key"`
++	Value string `json:"value"`
++}
++
++type MCPEnvVarInput struct {
++	Key   string `json:"key"`
++	Value string `json:"value"`
++}
++
++type MCPServer struct {
++	Name     string          `json:"name"`
++	Command  string          `json:"command"`
++	Args     []string        `json:"args"`
++	Env      []*MCPEnvVar    `json:"env"`
++	URL      string          `json:"url"`
++	Disabled bool            `json:"disabled"`
++	Status   MCPServerStatus `json:"status"`
++	Error    string          `json:"error"`
++	Tools    []*MCPTool      `json:"tools"`
++}
++
++type MCPServerInput struct {
++	Name     string            `json:"name"`
++	Command  string            `json:"command"`
++	Args     []string          `json:"args,omitempty"`
++	Env      []*MCPEnvVarInput `json:"env,omitempty"`
++	URL      *string           `json:"url,omitempty"`
++	Disabled *bool             `json:"disabled,omitempty"`
++}
++
++type MCPTool struct {
++	Name        string `json:"name"`
++	Description string `json:"description"`
++}
++
+ type MessageLog struct {
+ 	ID           int64          `json:"id"`
+ 	Type         MessageLogType `json:"type"`
+@@ -1009,6 +1045,65 @@ func (e KnowledgeGuideType) MarshalJSON() ([]byte, error) {
+ 	return buf.Bytes(), nil
+ }
+ 
++type MCPServerStatus string
++
++const (
++	MCPServerStatusConnected   MCPServerStatus = "connected"
++	MCPServerStatusDisabled    MCPServerStatus = "disabled"
++	MCPServerStatusUnsupported MCPServerStatus = "unsupported"
++	MCPServerStatusFailed      MCPServerStatus = "failed"
++)
++
++var AllMCPServerStatus = []MCPServerStatus{
++	MCPServerStatusConnected,
++	MCPServerStatusDisabled,
++	MCPServerStatusUnsupported,
++	MCPServerStatusFailed,
++}
++
++func (e MCPServerStatus) IsValid() bool {
++	switch e {
++	case MCPServerStatusConnected, MCPServerStatusDisabled, MCPServerStatusUnsupported, MCPServerStatusFailed:
++		return true
++	}
++	return false
++}
++
++func (e MCPServerStatus) String() string {
++	return string(e)
++}
++
++func (e *MCPServerStatus) UnmarshalGQL(v any) error {
++	str, ok := v.(string)
++	if !ok {
++		return fmt.Errorf("enums must be strings")
++	}
++
++	*e = MCPServerStatus(str)
++	if !e.IsValid() {
++		return fmt.Errorf("%s is not a valid MCPServerStatus", str)
++	}
++	return nil
++}
++
++func (e MCPServerStatus) MarshalGQL(w io.Writer) {
++	fmt.Fprint(w, strconv.Quote(e.String()))
++}
++
++func (e *MCPServerStatus) UnmarshalJSON(b []byte) error {
++	s, err := strconv.Unquote(string(b))
++	if err != nil {
++		return err
++	}
++	return e.UnmarshalGQL(s)
++}
++
++func (e MCPServerStatus) MarshalJSON() ([]byte, error) {
++	var buf bytes.Buffer
++	e.MarshalGQL(&buf)
++	return buf.Bytes(), nil
++}
++
+ type MessageLogType string
+ 
+ const (
+diff --git a/backend/pkg/graph/schema.graphqls b/backend/pkg/graph/schema.graphqls
+index d80f33b..b1f998e 100644
+--- a/backend/pkg/graph/schema.graphqls
++++ b/backend/pkg/graph/schema.graphqls
+@@ -729,6 +729,52 @@ type Provider {
+   type: ProviderType!
+ }
+ 
++# A configured MCP server. env values are returned to administrators only; they
++# may carry credentials the server needs.
++type MCPServer {
++  name: String!
++  command: String!
++  args: [String!]!
++  env: [MCPEnvVar!]!
++  url: String!
++  disabled: Boolean!
++  status: MCPServerStatus!
++  error: String!
++  tools: [MCPTool!]!
++}
++
++type MCPEnvVar {
++  key: String!
++  value: String!
++}
++
++type MCPTool {
++  name: String!
++  description: String!
++}
++
++enum MCPServerStatus {
++  connected
++  disabled
++  # a URL-only server: the HTTP/SSE transport is not implemented in this build
++  unsupported
++  failed
++}
++
++input MCPServerInput {
++  name: String!
++  command: String!
++  args: [String!]
++  env: [MCPEnvVarInput!]
++  url: String
++  disabled: Boolean
++}
++
++input MCPEnvVarInput {
++  key: String!
++  value: String!
++}
++
+ # Provider model manifest
+ type ModelConfig {
+   name: String!
+@@ -1069,7 +1115,9 @@ type Query {
+   knowledgeDocuments(filter: KnowledgeFilter, withContent: Boolean!): [KnowledgeDocument!]!
+   knowledgeDocument(id: String!): KnowledgeDocument!
+   searchKnowledge(query: String!, filter: KnowledgeFilter, limit: Int): [KnowledgeDocumentWithScore!]!
+-  
++
++  # MCP server management (settings administrators only)
++  mcpServers: [MCPServer!]!
+ }
+ 
+ type Mutation {
+@@ -1120,6 +1168,11 @@ type Mutation {
+   renameKnowledgeDocument(id: String!, question: String!): KnowledgeDocument!
+   deleteKnowledgeDocument(id: String!): ResultType!
+   anonymizeText(text: String!): String!
++
++  # MCP server management (settings administrators only)
++  createMCPServer(input: MCPServerInput!): MCPServer!
++  updateMCPServer(name: String!, input: MCPServerInput!): MCPServer!
++  deleteMCPServer(name: String!): ResultType!
+ }
+ 
+ type Subscription {
+diff --git a/backend/pkg/graph/schema.resolvers.go b/backend/pkg/graph/schema.resolvers.go
+index d8cba3b..6894602 100644
+--- a/backend/pkg/graph/schema.resolvers.go
++++ b/backend/pkg/graph/schema.resolvers.go
+@@ -1302,6 +1302,68 @@ func (r *mutationResolver) AnonymizeText(ctx context.Context, text string) (stri
+ 	return r.Replacer.ReplaceString(text), nil
+ }
+ 
++// CreateMCPServer is the resolver for the createMCPServer field.
++func (r *mutationResolver) CreateMCPServer(ctx context.Context, input model.MCPServerInput) (*model.MCPServer, error) {
++	if _, _, err := validatePermission(ctx, mcpPrivilege); err != nil {
++		return nil, err
++	}
++
++	name, sc, err := mcpInputToConfig(input)
++	if err != nil {
++		return nil, err
++	}
++
++	mgr := r.mcpManager(ctx)
++	if mcpServerView(mgr, name) != nil {
++		return nil, fmt.Errorf("server %q already exists", name)
++	}
++	if err := mgr.Upsert(ctx, name, sc); err != nil {
++		return nil, err
++	}
++	return mcpServerView(mgr, name), nil
++}
++
++// UpdateMCPServer is the resolver for the updateMCPServer field.
++func (r *mutationResolver) UpdateMCPServer(ctx context.Context, name string, input model.MCPServerInput) (*model.MCPServer, error) {
++	if _, _, err := validatePermission(ctx, mcpPrivilege); err != nil {
++		return nil, err
++	}
++
++	newName, sc, err := mcpInputToConfig(input)
++	if err != nil {
++		return nil, err
++	}
++
++	mgr := r.mcpManager(ctx)
++	if mcpServerView(mgr, name) == nil {
++		return nil, fmt.Errorf("server %q not found", name)
++	}
++	// A rename deletes the old entry so a stale name does not linger in the store.
++	if newName != name {
++		if mcpServerView(mgr, newName) != nil {
++			return nil, fmt.Errorf("server %q already exists", newName)
++		}
++		if err := mgr.Delete(ctx, name); err != nil {
++			return nil, err
++		}
++	}
++	if err := mgr.Upsert(ctx, newName, sc); err != nil {
++		return nil, err
++	}
++	return mcpServerView(mgr, newName), nil
++}
++
++// DeleteMCPServer is the resolver for the deleteMCPServer field.
++func (r *mutationResolver) DeleteMCPServer(ctx context.Context, name string) (model.ResultType, error) {
++	if _, _, err := validatePermission(ctx, mcpPrivilege); err != nil {
++		return model.ResultTypeError, err
++	}
++	if err := r.mcpManager(ctx).Delete(ctx, name); err != nil {
++		return model.ResultTypeError, err
++	}
++	return model.ResultTypeSuccess, nil
++}
++
+ // Providers is the resolver for the providers field.
+ func (r *queryResolver) Providers(ctx context.Context) ([]*model.Provider, error) {
+ 	uid, _, err := validatePermission(ctx, "providers.view")
+@@ -2616,6 +2678,20 @@ func (r *queryResolver) SearchKnowledge(ctx context.Context, query string, filte
+ 	return r.Knowledge.SearchUserDocuments(ctx, uid, query, filter, lim)
+ }
+ 
++// McpServers is the resolver for the mcpServers field.
++func (r *queryResolver) McpServers(ctx context.Context) ([]*model.MCPServer, error) {
++	if _, _, err := validatePermission(ctx, mcpPrivilege); err != nil {
++		return nil, err
++	}
++
++	views := r.mcpManager(ctx).List()
++	servers := make([]*model.MCPServer, 0, len(views))
++	for _, v := range views {
++		servers = append(servers, mcpViewToModel(v))
++	}
++	return servers, nil
++}
++
+ // FlowCreated is the resolver for the flowCreated field.
+ func (r *subscriptionResolver) FlowCreated(ctx context.Context) (<-chan *model.Flow, error) {
+ 	uid, admin, err := validatePermission(ctx, "flows.subscribe")
+diff --git a/backend/pkg/mcp/manager.go b/backend/pkg/mcp/manager.go
+index a17ef38..3b1a394 100644
+--- a/backend/pkg/mcp/manager.go
++++ b/backend/pkg/mcp/manager.go
+@@ -5,6 +5,7 @@ import (
+ 	"encoding/json"
+ 	"fmt"
+ 	"os"
++	"path/filepath"
+ 	"sort"
+ 	"strings"
+ 	"sync"
+@@ -36,21 +37,57 @@ type Tool struct {
+ 	InputSchema json.RawMessage
+ }
+ 
++// Status values a server can report in the management view.
++const (
++	StatusConnected   = "connected"
++	StatusDisabled    = "disabled"
++	StatusUnsupported = "unsupported"
++	StatusFailed      = "failed"
++)
++
++// ServerView is a management snapshot of one configured server: its definition,
++// its current connection status, and the tools it advertised when it connected.
++type ServerView struct {
++	Name     string
++	Command  string
++	Args     []string
++	Env      map[string]string
++	URL      string
++	Disabled bool
++	Status   string
++	Error    string
++	Tools    []Tool
++}
++
+ // Params are the primitives the tools layer passes in; keeping them primitive
+ // avoids importing pkg/config here and the dependency cycle that would create.
+ type Params struct {
+ 	Enabled    bool
+-	Inline     string // inline JSON, same shape as the config file
+-	ConfigPath string
++	Inline     string // inline JSON seed, same shape as the config file
++	ConfigPath string // read-only legacy config file (optional)
++	StorePath  string // writable CRUD store; empty means in-memory only (tests)
+ 	Timeout    time.Duration
+ }
+ 
+ // Manager owns the live stdio clients and the aggregated tool catalog. One is
+-// built per backend process and shared across flows.
++// built per backend process and shared across flows. It is safe for concurrent
++// use: executors read Tools/CallTool while the management API mutates servers.
+ type Manager struct {
+-	clients map[string]*Client
+-	tools   []Tool
+-	timeout time.Duration
++	mu        sync.RWMutex
++	enabled   bool
++	storePath string
++	timeout   time.Duration
++
++	servers map[string]ServerConfig // desired configuration (source of truth)
++	clients map[string]*Client      // live connections, keyed by server name
++	tools   []Tool                  // aggregated catalog across connected servers
++	status  map[string]serverStatus // last reconcile result per server
++}
++
++type serverStatus struct {
++	state string
++	err   string
++	tools []Tool
+ }
+ 
+ var (
+@@ -67,7 +104,14 @@ func Global(ctx context.Context, p Params) *Manager {
+ }
+ 
+ func newManager(ctx context.Context, p Params) *Manager {
+-	m := &Manager{clients: map[string]*Client{}, timeout: p.Timeout}
++	m := &Manager{
++		enabled:   p.Enabled,
++		storePath: p.StorePath,
++		timeout:   p.Timeout,
++		servers:   map[string]ServerConfig{},
++		clients:   map[string]*Client{},
++		status:    map[string]serverStatus{},
++	}
+ 	if m.timeout <= 0 {
+ 		m.timeout = 60 * time.Second
+ 	}
+@@ -75,48 +119,97 @@ func newManager(ctx context.Context, p Params) *Manager {
+ 		return m
+ 	}
+ 
+-	servers, err := loadServers(p.Inline, p.ConfigPath)
++	servers, err := m.loadInitial(p.Inline, p.ConfigPath)
+ 	if err != nil {
+ 		logrus.WithContext(ctx).WithError(err).Warn("mcp: reading server configuration; MCP disabled")
+ 		return m
+ 	}
+ 
+-	for _, name := range sortedKeys(servers) {
+-		sc := servers[name]
+-		if sc.Disabled {
+-			continue
++	m.servers = servers
++	m.reconcileLocked(ctx)
++	return m
++}
++
++// loadInitial resolves the starting configuration. The writable store wins when it
++// exists; otherwise the inline seed or the legacy config path is used and, when a
++// store path is set, written through so later edits have a file to amend.
++func (m *Manager) loadInitial(inline, configPath string) (map[string]ServerConfig, error) {
++	if m.storePath != "" {
++		if data, err := os.ReadFile(m.storePath); err == nil {
++			return parseServers(string(data))
++		} else if !os.IsNotExist(err) {
++			return nil, fmt.Errorf("read store %q: %w", m.storePath, err)
++		}
++	}
++
++	seed, err := loadServers(inline, configPath)
++	if err != nil {
++		return nil, err
++	}
++	if seed == nil {
++		seed = map[string]ServerConfig{}
++	}
++	if m.storePath != "" {
++		if err := m.persist(seed); err != nil {
++			return nil, fmt.Errorf("seed store: %w", err)
+ 		}
+-		if sc.Command == "" { // URL-only entry: no stdio transport yet
++	}
++	return seed, nil
++}
++
++// reconcileLocked closes every live client and reconnects each enabled stdio
++// server from m.servers, rebuilding the aggregated catalog and per-server status.
++// The caller must hold m.mu for writing.
++func (m *Manager) reconcileLocked(ctx context.Context) {
++	for name, c := range m.clients {
++		c.Close()
++		delete(m.clients, name)
++	}
++	m.tools = nil
++	m.status = map[string]serverStatus{}
++
++	for _, name := range sortedKeys(m.servers) {
++		sc := m.servers[name]
++		switch {
++		case sc.Disabled:
++			m.status[name] = serverStatus{state: StatusDisabled}
++		case sc.Command == "":
+ 			if sc.URL != "" {
+ 				logrus.WithContext(ctx).Warnf("mcp: server %q uses url transport, not supported in this build; skipped", name)
+ 			}
+-			continue
+-		}
+-		if err := m.connect(ctx, name, sc); err != nil {
+-			logrus.WithContext(ctx).WithError(err).Warnf("mcp: server %q failed to connect; skipped", name)
++			m.status[name] = serverStatus{state: StatusUnsupported}
++		default:
++			if tools, err := m.connectLocked(ctx, name, sc); err != nil {
++				logrus.WithContext(ctx).WithError(err).Warnf("mcp: server %q failed to connect; skipped", name)
++				m.status[name] = serverStatus{state: StatusFailed, err: err.Error()}
++			} else {
++				m.status[name] = serverStatus{state: StatusConnected, tools: tools}
++				m.tools = append(m.tools, tools...)
++			}
+ 		}
+ 	}
+-	return m
+ }
+ 
+-func (m *Manager) connect(ctx context.Context, name string, sc ServerConfig) error {
++// connectLocked starts one server and records its client. The caller holds m.mu.
++func (m *Manager) connectLocked(ctx context.Context, name string, sc ServerConfig) ([]Tool, error) {
+ 	initCtx, cancel := context.WithTimeout(ctx, m.timeout)
+ 	defer cancel()
+ 
+ 	client, err := NewClient(initCtx, sc.Command, sc.Args, flattenEnv(sc.Env))
+ 	if err != nil {
+-		return err
++		return nil, err
+ 	}
+ 
+ 	descriptors, err := client.ListTools(initCtx)
+ 	if err != nil {
+ 		client.Close()
+-		return fmt.Errorf("tools/list: %w", err)
++		return nil, fmt.Errorf("tools/list: %w", err)
+ 	}
+ 
+ 	m.clients[name] = client
++	tools := make([]Tool, 0, len(descriptors))
+ 	for _, d := range descriptors {
+-		m.tools = append(m.tools, Tool{
++		tools = append(tools, Tool{
+ 			Server:      name,
+ 			Name:        d.Name,
+ 			Description: d.Description,
+@@ -124,23 +217,135 @@ func (m *Manager) connect(ctx context.Context, name string, sc ServerConfig) err
+ 		})
+ 	}
+ 	logrus.WithContext(ctx).Infof("mcp: server %q connected, %d tools", name, len(descriptors))
+-	return nil
++	return tools, nil
+ }
+ 
+ // Tools returns the aggregated catalog across connected servers.
+-func (m *Manager) Tools() []Tool { return m.tools }
++func (m *Manager) Tools() []Tool {
++	m.mu.RLock()
++	defer m.mu.RUnlock()
++	out := make([]Tool, len(m.tools))
++	copy(out, m.tools)
++	return out
++}
+ 
+ // CallTool invokes a tool on the named server under the manager's per-call timeout.
+ func (m *Manager) CallTool(ctx context.Context, server, tool string, args json.RawMessage) (CallResult, error) {
++	m.mu.RLock()
+ 	client, ok := m.clients[server]
++	timeout := m.timeout
++	m.mu.RUnlock()
+ 	if !ok {
+ 		return CallResult{}, fmt.Errorf("mcp server %q is not connected", server)
+ 	}
+-	callCtx, cancel := context.WithTimeout(ctx, m.timeout)
++	callCtx, cancel := context.WithTimeout(ctx, timeout)
+ 	defer cancel()
+ 	return client.CallTool(callCtx, tool, args)
+ }
+ 
++// List returns a management snapshot of every configured server, sorted by name.
++func (m *Manager) List() []ServerView {
++	m.mu.RLock()
++	defer m.mu.RUnlock()
++
++	views := make([]ServerView, 0, len(m.servers))
++	for _, name := range sortedKeys(m.servers) {
++		sc := m.servers[name]
++		st := m.status[name]
++		state := st.state
++		if state == "" {
++			state = StatusFailed
++		}
++		views = append(views, ServerView{
++			Name:     name,
++			Command:  sc.Command,
++			Args:     sc.Args,
++			Env:      sc.Env,
++			URL:      sc.URL,
++			Disabled: sc.Disabled,
++			Status:   state,
++			Error:    st.err,
++			Tools:    st.tools,
++		})
++	}
++	return views
++}
++
++// Enabled reports whether MCP is on for this process.
++func (m *Manager) Enabled() bool {
++	m.mu.RLock()
++	defer m.mu.RUnlock()
++	return m.enabled
++}
++
++// Upsert creates or replaces a server, persists the change, and reconnects so the
++// live catalog reflects it. A write to a running process with MCP disabled is refused.
++func (m *Manager) Upsert(ctx context.Context, name string, sc ServerConfig) error {
++	name = strings.TrimSpace(name)
++	if name == "" {
++		return fmt.Errorf("server name is required")
++	}
++
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if !m.enabled {
++		return fmt.Errorf("mcp is disabled on this server")
++	}
++
++	next := cloneServers(m.servers)
++	next[name] = sc
++	if err := m.persist(next); err != nil {
++		return err
++	}
++	m.servers = next
++	m.reconcileLocked(ctx)
++	return nil
++}
++
++// Delete removes a server by name, persists the change, and reconnects the rest.
++func (m *Manager) Delete(ctx context.Context, name string) error {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if !m.enabled {
++		return fmt.Errorf("mcp is disabled on this server")
++	}
++	if _, ok := m.servers[name]; !ok {
++		return fmt.Errorf("server %q not found", name)
++	}
++
++	next := cloneServers(m.servers)
++	delete(next, name)
++	if err := m.persist(next); err != nil {
++		return err
++	}
++	m.servers = next
++	m.reconcileLocked(ctx)
++	return nil
++}
++
++// persist writes the given configuration to the store file, atomically via a
++// temp-file rename. It is a no-op when no store path is configured (tests).
++func (m *Manager) persist(servers map[string]ServerConfig) error {
++	if m.storePath == "" {
++		return nil
++	}
++	if err := os.MkdirAll(filepath.Dir(m.storePath), 0o755); err != nil {
++		return fmt.Errorf("create store directory: %w", err)
++	}
++	data, err := json.MarshalIndent(serversFile{MCPServers: servers}, "", "  ")
++	if err != nil {
++		return fmt.Errorf("marshal store: %w", err)
++	}
++	tmp := m.storePath + ".tmp"
++	if err := os.WriteFile(tmp, data, 0o600); err != nil {
++		return fmt.Errorf("write store: %w", err)
++	}
++	if err := os.Rename(tmp, m.storePath); err != nil {
++		return fmt.Errorf("replace store: %w", err)
++	}
++	return nil
++}
++
+ func loadServers(inline, path string) (map[string]ServerConfig, error) {
+ 	raw := strings.TrimSpace(inline)
+ 	if raw == "" && path != "" {
+@@ -153,16 +358,27 @@ func loadServers(inline, path string) (map[string]ServerConfig, error) {
+ 	if raw == "" {
+ 		return nil, nil
+ 	}
++	return parseServers(raw)
++}
+ 
+-	// Accept both the Claude shape ({"mcpServers":{...}}) and a bare name->config map.
++// parseServers accepts both the Claude shape ({"mcpServers":{...}}) and a bare
++// name->config map, and never returns a nil map on success.
++func parseServers(raw string) (map[string]ServerConfig, error) {
++	raw = strings.TrimSpace(raw)
++	if raw == "" {
++		return map[string]ServerConfig{}, nil
++	}
+ 	var wrapped serversFile
+-	if err := json.Unmarshal([]byte(raw), &wrapped); err == nil && len(wrapped.MCPServers) > 0 {
++	if err := json.Unmarshal([]byte(raw), &wrapped); err == nil && wrapped.MCPServers != nil {
+ 		return wrapped.MCPServers, nil
+ 	}
+ 	var bare map[string]ServerConfig
+ 	if err := json.Unmarshal([]byte(raw), &bare); err != nil {
+ 		return nil, fmt.Errorf("parse configuration: %w", err)
+ 	}
++	if bare == nil {
++		bare = map[string]ServerConfig{}
++	}
+ 	return bare, nil
+ }
+ 
+@@ -174,6 +390,14 @@ func flattenEnv(env map[string]string) []string {
+ 	return out
+ }
+ 
++func cloneServers(in map[string]ServerConfig) map[string]ServerConfig {
++	out := make(map[string]ServerConfig, len(in))
++	for k, v := range in {
++		out[k] = v
++	}
++	return out
++}
++
+ func sortedKeys(m map[string]ServerConfig) []string {
+ 	keys := make([]string, 0, len(m))
+ 	for k := range m {
+diff --git a/backend/pkg/mcp/manager_test.go b/backend/pkg/mcp/manager_test.go
+new file mode 100644
+index 0000000..1d6ab15
+--- /dev/null
++++ b/backend/pkg/mcp/manager_test.go
+@@ -0,0 +1,108 @@
++package mcp
++
++import (
++	"context"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++// fakeServerConfig points a stdio server at the re-exec fake in client_test.go.
++func fakeServerConfig() ServerConfig {
++	return ServerConfig{
++		Command: os.Args[0],
++		Args:    []string{"-test.run=TestHelperProcess", "--"},
++		Env:     map[string]string{"GO_MCP_FAKE": "1"},
++	}
++}
++
++func TestManager_Upsert_PersistsConnectsAndReloads(t *testing.T) {
++	store := filepath.Join(t.TempDir(), "mcp-servers.json")
++	ctx := context.Background()
++
++	m := newManager(ctx, Params{Enabled: true, StorePath: store, Timeout: 5 * time.Second})
++	if err := m.Upsert(ctx, "fake", fakeServerConfig()); err != nil {
++		t.Fatalf("Upsert: %v", err)
++	}
++
++	views := m.List()
++	if len(views) != 1 || views[0].Name != "fake" {
++		t.Fatalf("List = %+v, want one server %q", views, "fake")
++	}
++	if views[0].Status != StatusConnected {
++		t.Fatalf("status = %q (err %q), want connected", views[0].Status, views[0].Error)
++	}
++
++	data, err := os.ReadFile(store)
++	if err != nil {
++		t.Fatalf("store was not written: %v", err)
++	}
++	var sf serversFile
++	if err := json.Unmarshal(data, &sf); err != nil || len(sf.MCPServers) != 1 {
++		t.Fatalf("store does not hold one server: %s", data)
++	}
++
++	// A fresh manager must recover the configuration from the store file alone.
++	reloaded := newManager(ctx, Params{Enabled: true, StorePath: store, Timeout: 5 * time.Second})
++	if got := reloaded.List(); len(got) != 1 || got[0].Name != "fake" {
++		t.Fatalf("reloaded List = %+v, want the persisted server", got)
++	}
++}
++
++func TestManager_Delete_RemovesFromStoreAndRefusesMissing(t *testing.T) {
++	store := filepath.Join(t.TempDir(), "s.json")
++	ctx := context.Background()
++
++	m := newManager(ctx, Params{Enabled: true, StorePath: store, Timeout: 5 * time.Second})
++	// Disabled servers exercise the store without starting a subprocess.
++	if err := m.Upsert(ctx, "a", ServerConfig{Command: "noop", Disabled: true}); err != nil {
++		t.Fatalf("Upsert a: %v", err)
++	}
++	if err := m.Upsert(ctx, "b", ServerConfig{Command: "noop", Disabled: true}); err != nil {
++		t.Fatalf("Upsert b: %v", err)
++	}
++
++	if err := m.Delete(ctx, "a"); err != nil {
++		t.Fatalf("Delete a: %v", err)
++	}
++
++	views := m.List()
++	if len(views) != 1 || views[0].Name != "b" {
++		t.Fatalf("List = %+v, want only b", views)
++	}
++	if views[0].Status != StatusDisabled {
++		t.Fatalf("status = %q, want disabled", views[0].Status)
++	}
++
++	if err := m.Delete(ctx, "missing"); err == nil {
++		t.Fatal("Delete of an unknown server should fail")
++	}
++}
++
++func TestManager_Mutations_RefusedWhenDisabled(t *testing.T) {
++	ctx := context.Background()
++	m := newManager(ctx, Params{Enabled: false})
++
++	if err := m.Upsert(ctx, "x", ServerConfig{Command: "noop"}); err == nil {
++		t.Fatal("Upsert should be refused when MCP is disabled")
++	}
++	if err := m.Delete(ctx, "x"); err == nil {
++		t.Fatal("Delete should be refused when MCP is disabled")
++	}
++}
++
++func TestManager_SeedsStoreFromInlineOnce(t *testing.T) {
++	store := filepath.Join(t.TempDir(), "seed.json")
++	ctx := context.Background()
++	inline := `{"mcpServers":{"seeded":{"command":"noop","disabled":true}}}`
++
++	m := newManager(ctx, Params{Enabled: true, Inline: inline, StorePath: store, Timeout: 5 * time.Second})
++	if got := m.List(); len(got) != 1 || got[0].Name != "seeded" {
++		t.Fatalf("inline seed not loaded: %+v", got)
++	}
++	if _, err := os.Stat(store); err != nil {
++		t.Fatalf("inline seed was not written through to the store: %v", err)
++	}
++}
+diff --git a/backend/pkg/tools/mcp.go b/backend/pkg/tools/mcp.go
+index e801e1b..ea42ae0 100644
+--- a/backend/pkg/tools/mcp.go
++++ b/backend/pkg/tools/mcp.go
+@@ -41,6 +41,7 @@ func buildMCPTools(ctx context.Context, cfg *config.Config) *mcpTools {
+ 		Enabled:    cfg.MCPEnabled,
+ 		Inline:     cfg.MCPServers,
+ 		ConfigPath: cfg.MCPServersConfigPath,
++		StorePath:  cfg.MCPStorePath(),
+ 		Timeout:    cfg.MCPCallTimeoutDuration(),
+ 	})
+ 
+diff --git a/frontend/graphql-schema.graphql b/frontend/graphql-schema.graphql
+index 7029c61..3309362 100644
+--- a/frontend/graphql-schema.graphql
++++ b/frontend/graphql-schema.graphql
+@@ -1457,3 +1457,51 @@ subscription knowledgeDocumentDeleted {
+         ...knowledgeDocumentFragment
+     }
+ }
++
++fragment mcpToolFragment on MCPTool {
++    name
++    description
++}
++
++fragment mcpEnvVarFragment on MCPEnvVar {
++    key
++    value
++}
++
++fragment mcpServerFragment on MCPServer {
++    name
++    command
++    args
++    env {
++        ...mcpEnvVarFragment
++    }
++    url
++    disabled
++    status
++    error
++    tools {
++        ...mcpToolFragment
++    }
++}
++
++query mcpServers {
++    mcpServers {
++        ...mcpServerFragment
++    }
++}
++
++mutation createMCPServer($input: MCPServerInput!) {
++    createMCPServer(input: $input) {
++        ...mcpServerFragment
++    }
++}
++
++mutation updateMCPServer($name: String!, $input: MCPServerInput!) {
++    updateMCPServer(name: $name, input: $input) {
++        ...mcpServerFragment
++    }
++}
++
++mutation deleteMCPServer($name: String!) {
++    deleteMCPServer(name: $name)
++}
+diff --git a/frontend/src/app.tsx b/frontend/src/app.tsx
+index 050e84c..2708201 100644
+--- a/frontend/src/app.tsx
++++ b/frontend/src/app.tsx
+@@ -51,6 +51,7 @@ const Templates = lazy(() => import('@/pages/templates/templates'));
+ const OAuthResult = lazy(() => import('@/pages/oauth-result'));
+ const SettingsAccount = lazy(() => import('@/pages/settings/settings-account'));
+ const SettingsAPITokens = lazy(() => import('@/pages/settings/settings-api-tokens'));
++const SettingsMCP = lazy(() => import('@/pages/settings/settings-mcp'));
+ const SettingsPrompt = lazy(() => import('@/pages/settings/settings-prompt'));
+ const SettingsPrompts = lazy(() => import('@/pages/settings/settings-prompts'));
+ const SettingsProvider = lazy(() => import('@/pages/settings/settings-provider'));
+@@ -236,6 +237,11 @@ const router = createBrowserRouter(
+                         handle={routeTitles.apiTokens}
+                         path="api-tokens"
+                     />
++                    <Route
++                        element={<SettingsMCP />}
++                        handle={routeTitles.mcp}
++                        path="mcp"
++                    />
+                     <Route
+                         element={
+                             <Navigate
+diff --git a/frontend/src/components/layouts/settings/settings-sidebar.tsx b/frontend/src/components/layouts/settings/settings-sidebar.tsx
+index 1aaf043..e2309bb 100644
+--- a/frontend/src/components/layouts/settings/settings-sidebar.tsx
++++ b/frontend/src/components/layouts/settings/settings-sidebar.tsx
+@@ -1,6 +1,6 @@
+ import type { ReactNode } from 'react';
+ 
+-import { ArrowLeft, FileText, Key, Plug, Settings as SettingsIcon, User } from 'lucide-react';
++import { ArrowLeft, FileText, Key, Plug, Server, Settings as SettingsIcon, User } from 'lucide-react';
+ import { useState } from 'react';
+ import { NavLink, useLocation } from 'react-router-dom';
+ 
+@@ -55,6 +55,12 @@ const menuItems: readonly MenuItem[] = [
+         path: routes.settings.apiTokens,
+         title: 'API Tokens',
+     },
++    {
++        icon: <Server className="size-4" />,
++        id: 'mcp',
++        path: routes.settings.mcp,
++        title: 'MCP Servers',
++    },
+ ] as const;
+ 
+ export function SettingsSidebar() {
+diff --git a/frontend/src/graphql/types.ts b/frontend/src/graphql/types.ts
+index cdd4c6e..f77c827 100644
+--- a/frontend/src/graphql/types.ts
++++ b/frontend/src/graphql/types.ts
+@@ -125,6 +125,27 @@ export enum KnowledgeGuideType {
+     Use = 'use',
+ }
+ 
++export type McpEnvVarInput = {
++    key: string;
++    value: string;
++};
++
++export type McpServerInput = {
++    args?: Array<string> | null | undefined;
++    command: string;
++    disabled?: boolean | null | undefined;
++    env?: Array<McpEnvVarInput> | null | undefined;
++    name: string;
++    url?: string | null | undefined;
++};
++
++export enum McpServerStatus {
++    Connected = 'connected',
++    Disabled = 'disabled',
++    Failed = 'failed',
++    Unsupported = 'unsupported',
++}
++
+ export enum MessageLogType {
+     Advice = 'advice',
+     Answer = 'answer',
+@@ -1447,6 +1468,45 @@ export type KnowledgeDocumentDeletedSubscriptionVariables = Exact<{ [key: string
+ 
+ export type KnowledgeDocumentDeletedSubscription = { knowledgeDocumentDeleted: KnowledgeDocumentFragmentFragment };
+ 
++export type McpToolFragmentFragment = { name: string; description: string };
++
++export type McpEnvVarFragmentFragment = { key: string; value: string };
++
++export type McpServerFragmentFragment = {
++    name: string;
++    command: string;
++    args: Array<string>;
++    url: string;
++    disabled: boolean;
++    status: McpServerStatus;
++    error: string;
++    env: Array<McpEnvVarFragmentFragment>;
++    tools: Array<McpToolFragmentFragment>;
++};
++
++export type McpServersQueryVariables = Exact<{ [key: string]: never }>;
++
++export type McpServersQuery = { mcpServers: Array<McpServerFragmentFragment> };
++
++export type CreateMcpServerMutationVariables = Exact<{
++    input: McpServerInput;
++}>;
++
++export type CreateMcpServerMutation = { createMCPServer: McpServerFragmentFragment };
++
++export type UpdateMcpServerMutationVariables = Exact<{
++    name: string;
++    input: McpServerInput;
++}>;
++
++export type UpdateMcpServerMutation = { updateMCPServer: McpServerFragmentFragment };
++
++export type DeleteMcpServerMutationVariables = Exact<{
++    name: string;
++}>;
++
++export type DeleteMcpServerMutation = { deleteMCPServer: ResultType };
++
+ export const SettingsFragmentFragmentDoc = {
+     kind: 'Document',
+     definitions: [
+@@ -3433,6 +3493,104 @@ export const UserPreferencesFragmentFragmentDoc = {
+         },
+     ],
+ } as unknown as DocumentNode<UserPreferencesFragmentFragment, unknown>;
++export const McpEnvVarFragmentFragmentDoc = {
++    kind: 'Document',
++    definitions: [
++        {
++            kind: 'FragmentDefinition',
++            name: { kind: 'Name', value: 'mcpEnvVarFragment' },
++            typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'MCPEnvVar' } },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    { kind: 'Field', name: { kind: 'Name', value: 'key' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'value' } },
++                ],
++            },
++        },
++    ],
++} as unknown as DocumentNode<McpEnvVarFragmentFragment, unknown>;
++export const McpToolFragmentFragmentDoc = {
++    kind: 'Document',
++    definitions: [
++        {
++            kind: 'FragmentDefinition',
++            name: { kind: 'Name', value: 'mcpToolFragment' },
++            typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'MCPTool' } },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    { kind: 'Field', name: { kind: 'Name', value: 'name' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'description' } },
++                ],
++            },
++        },
++    ],
++} as unknown as DocumentNode<McpToolFragmentFragment, unknown>;
++export const McpServerFragmentFragmentDoc = {
++    kind: 'Document',
++    definitions: [
++        {
++            kind: 'FragmentDefinition',
++            name: { kind: 'Name', value: 'mcpServerFragment' },
++            typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'MCPServer' } },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    { kind: 'Field', name: { kind: 'Name', value: 'name' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'command' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'args' } },
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'env' },
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [
++                                { kind: 'FragmentSpread', name: { kind: 'Name', value: 'mcpEnvVarFragment' } },
++                            ],
++                        },
++                    },
++                    { kind: 'Field', name: { kind: 'Name', value: 'url' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'disabled' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'status' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'error' } },
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'tools' },
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [{ kind: 'FragmentSpread', name: { kind: 'Name', value: 'mcpToolFragment' } }],
++                        },
++                    },
++                ],
++            },
++        },
++        {
++            kind: 'FragmentDefinition',
++            name: { kind: 'Name', value: 'mcpEnvVarFragment' },
++            typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'MCPEnvVar' } },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    { kind: 'Field', name: { kind: 'Name', value: 'key' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'value' } },
++                ],
++            },
++        },
++        {
++            kind: 'FragmentDefinition',
++            name: { kind: 'Name', value: 'mcpToolFragment' },
++            typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'MCPTool' } },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    { kind: 'Field', name: { kind: 'Name', value: 'name' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'description' } },
++                ],
++            },
++        },
++    ],
++} as unknown as DocumentNode<McpServerFragmentFragment, unknown>;
+ export const FlowsDocument = {
+     kind: 'Document',
+     definitions: [
+@@ -12798,3 +12956,332 @@ export const KnowledgeDocumentDeletedDocument = {
+         },
+     ],
+ } as unknown as DocumentNode<KnowledgeDocumentDeletedSubscription, KnowledgeDocumentDeletedSubscriptionVariables>;
++export const McpServersDocument = {
++    kind: 'Document',
++    definitions: [
++        {
++            kind: 'OperationDefinition',
++            operation: 'query',
++            name: { kind: 'Name', value: 'mcpServers' },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'mcpServers' },
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [
++                                { kind: 'FragmentSpread', name: { kind: 'Name', value: 'mcpServerFragment' } },
++                            ],
++                        },
++                    },
++                ],
++            },
++        },
++        {
++            kind: 'FragmentDefinition',
++            name: { kind: 'Name', value: 'mcpEnvVarFragment' },
++            typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'MCPEnvVar' } },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    { kind: 'Field', name: { kind: 'Name', value: 'key' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'value' } },
++                ],
++            },
++        },
++        {
++            kind: 'FragmentDefinition',
++            name: { kind: 'Name', value: 'mcpToolFragment' },
++            typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'MCPTool' } },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    { kind: 'Field', name: { kind: 'Name', value: 'name' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'description' } },
++                ],
++            },
++        },
++        {
++            kind: 'FragmentDefinition',
++            name: { kind: 'Name', value: 'mcpServerFragment' },
++            typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'MCPServer' } },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    { kind: 'Field', name: { kind: 'Name', value: 'name' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'command' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'args' } },
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'env' },
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [
++                                { kind: 'FragmentSpread', name: { kind: 'Name', value: 'mcpEnvVarFragment' } },
++                            ],
++                        },
++                    },
++                    { kind: 'Field', name: { kind: 'Name', value: 'url' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'disabled' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'status' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'error' } },
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'tools' },
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [{ kind: 'FragmentSpread', name: { kind: 'Name', value: 'mcpToolFragment' } }],
++                        },
++                    },
++                ],
++            },
++        },
++    ],
++} as unknown as DocumentNode<McpServersQuery, McpServersQueryVariables>;
++export const CreateMcpServerDocument = {
++    kind: 'Document',
++    definitions: [
++        {
++            kind: 'OperationDefinition',
++            operation: 'mutation',
++            name: { kind: 'Name', value: 'createMCPServer' },
++            variableDefinitions: [
++                {
++                    kind: 'VariableDefinition',
++                    variable: { kind: 'Variable', name: { kind: 'Name', value: 'input' } },
++                    type: {
++                        kind: 'NonNullType',
++                        type: { kind: 'NamedType', name: { kind: 'Name', value: 'MCPServerInput' } },
++                    },
++                },
++            ],
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'createMCPServer' },
++                        arguments: [
++                            {
++                                kind: 'Argument',
++                                name: { kind: 'Name', value: 'input' },
++                                value: { kind: 'Variable', name: { kind: 'Name', value: 'input' } },
++                            },
++                        ],
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [
++                                { kind: 'FragmentSpread', name: { kind: 'Name', value: 'mcpServerFragment' } },
++                            ],
++                        },
++                    },
++                ],
++            },
++        },
++        {
++            kind: 'FragmentDefinition',
++            name: { kind: 'Name', value: 'mcpEnvVarFragment' },
++            typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'MCPEnvVar' } },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    { kind: 'Field', name: { kind: 'Name', value: 'key' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'value' } },
++                ],
++            },
++        },
++        {
++            kind: 'FragmentDefinition',
++            name: { kind: 'Name', value: 'mcpToolFragment' },
++            typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'MCPTool' } },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    { kind: 'Field', name: { kind: 'Name', value: 'name' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'description' } },
++                ],
++            },
++        },
++        {
++            kind: 'FragmentDefinition',
++            name: { kind: 'Name', value: 'mcpServerFragment' },
++            typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'MCPServer' } },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    { kind: 'Field', name: { kind: 'Name', value: 'name' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'command' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'args' } },
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'env' },
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [
++                                { kind: 'FragmentSpread', name: { kind: 'Name', value: 'mcpEnvVarFragment' } },
++                            ],
++                        },
++                    },
++                    { kind: 'Field', name: { kind: 'Name', value: 'url' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'disabled' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'status' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'error' } },
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'tools' },
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [{ kind: 'FragmentSpread', name: { kind: 'Name', value: 'mcpToolFragment' } }],
++                        },
++                    },
++                ],
++            },
++        },
++    ],
++} as unknown as DocumentNode<CreateMcpServerMutation, CreateMcpServerMutationVariables>;
++export const UpdateMcpServerDocument = {
++    kind: 'Document',
++    definitions: [
++        {
++            kind: 'OperationDefinition',
++            operation: 'mutation',
++            name: { kind: 'Name', value: 'updateMCPServer' },
++            variableDefinitions: [
++                {
++                    kind: 'VariableDefinition',
++                    variable: { kind: 'Variable', name: { kind: 'Name', value: 'name' } },
++                    type: { kind: 'NonNullType', type: { kind: 'NamedType', name: { kind: 'Name', value: 'String' } } },
++                },
++                {
++                    kind: 'VariableDefinition',
++                    variable: { kind: 'Variable', name: { kind: 'Name', value: 'input' } },
++                    type: {
++                        kind: 'NonNullType',
++                        type: { kind: 'NamedType', name: { kind: 'Name', value: 'MCPServerInput' } },
++                    },
++                },
++            ],
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'updateMCPServer' },
++                        arguments: [
++                            {
++                                kind: 'Argument',
++                                name: { kind: 'Name', value: 'name' },
++                                value: { kind: 'Variable', name: { kind: 'Name', value: 'name' } },
++                            },
++                            {
++                                kind: 'Argument',
++                                name: { kind: 'Name', value: 'input' },
++                                value: { kind: 'Variable', name: { kind: 'Name', value: 'input' } },
++                            },
++                        ],
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [
++                                { kind: 'FragmentSpread', name: { kind: 'Name', value: 'mcpServerFragment' } },
++                            ],
++                        },
++                    },
++                ],
++            },
++        },
++        {
++            kind: 'FragmentDefinition',
++            name: { kind: 'Name', value: 'mcpEnvVarFragment' },
++            typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'MCPEnvVar' } },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    { kind: 'Field', name: { kind: 'Name', value: 'key' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'value' } },
++                ],
++            },
++        },
++        {
++            kind: 'FragmentDefinition',
++            name: { kind: 'Name', value: 'mcpToolFragment' },
++            typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'MCPTool' } },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    { kind: 'Field', name: { kind: 'Name', value: 'name' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'description' } },
++                ],
++            },
++        },
++        {
++            kind: 'FragmentDefinition',
++            name: { kind: 'Name', value: 'mcpServerFragment' },
++            typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'MCPServer' } },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    { kind: 'Field', name: { kind: 'Name', value: 'name' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'command' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'args' } },
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'env' },
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [
++                                { kind: 'FragmentSpread', name: { kind: 'Name', value: 'mcpEnvVarFragment' } },
++                            ],
++                        },
++                    },
++                    { kind: 'Field', name: { kind: 'Name', value: 'url' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'disabled' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'status' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'error' } },
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'tools' },
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [{ kind: 'FragmentSpread', name: { kind: 'Name', value: 'mcpToolFragment' } }],
++                        },
++                    },
++                ],
++            },
++        },
++    ],
++} as unknown as DocumentNode<UpdateMcpServerMutation, UpdateMcpServerMutationVariables>;
++export const DeleteMcpServerDocument = {
++    kind: 'Document',
++    definitions: [
++        {
++            kind: 'OperationDefinition',
++            operation: 'mutation',
++            name: { kind: 'Name', value: 'deleteMCPServer' },
++            variableDefinitions: [
++                {
++                    kind: 'VariableDefinition',
++                    variable: { kind: 'Variable', name: { kind: 'Name', value: 'name' } },
++                    type: { kind: 'NonNullType', type: { kind: 'NamedType', name: { kind: 'Name', value: 'String' } } },
++                },
++            ],
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'deleteMCPServer' },
++                        arguments: [
++                            {
++                                kind: 'Argument',
++                                name: { kind: 'Name', value: 'name' },
++                                value: { kind: 'Variable', name: { kind: 'Name', value: 'name' } },
++                            },
++                        ],
++                    },
++                ],
++            },
++        },
++    ],
++} as unknown as DocumentNode<DeleteMcpServerMutation, DeleteMcpServerMutationVariables>;
+diff --git a/frontend/src/lib/route-titles/index.ts b/frontend/src/lib/route-titles/index.ts
+index d4edb56..120bf0c 100644
+--- a/frontend/src/lib/route-titles/index.ts
++++ b/frontend/src/lib/route-titles/index.ts
+@@ -57,6 +57,7 @@ export const routeTitles = {
+     },
+     knowledges: { title: 'Knowledges' },
+     login: { title: 'Login' },
++    mcp: { title: 'MCP Servers' },
+     newFlow: { title: 'New flow' },
+     oauth: { title: 'OAuth' },
+     prompt: {
+diff --git a/frontend/src/lib/routes.ts b/frontend/src/lib/routes.ts
+index 707bc45..dd883f2 100644
+--- a/frontend/src/lib/routes.ts
++++ b/frontend/src/lib/routes.ts
+@@ -37,6 +37,7 @@ export const routes = {
+     settings: {
+         account: '/settings/account',
+         apiTokens: '/settings/api-tokens',
++        mcp: '/settings/mcp',
+         newProvider: ({ id, type }: { id?: string; type?: string } = {}) =>
+             withQuery('/settings/providers/new', { id, type }),
+         prompt: (name: string) => `/settings/prompts/${name}`,
+diff --git a/frontend/src/pages/settings/settings-mcp.tsx b/frontend/src/pages/settings/settings-mcp.tsx
+new file mode 100644
+index 0000000..82ad144
+--- /dev/null
++++ b/frontend/src/pages/settings/settings-mcp.tsx
+@@ -0,0 +1,397 @@
++import { useMutation, useQuery } from '@apollo/client/react';
++import { Pencil, Plus, Server, Trash, X } from 'lucide-react';
++import { useCallback, useMemo, useState } from 'react';
++import { toast } from 'sonner';
++
++import type { McpServerFragmentFragment, McpServerInput } from '@/graphql/types';
++
++import {
++    AppHeader,
++    AppHeaderAction,
++    AppHeaderActions,
++    AppHeaderContent,
++    AppHeaderTitle,
++} from '@/components/layouts/app/app-header';
++import ConfirmationDialog from '@/components/shared/confirmation-dialog';
++import { ErrorState } from '@/components/shared/error-state';
++import { LoadingState } from '@/components/shared/loading-state';
++import { Badge } from '@/components/ui/badge';
++import { Button } from '@/components/ui/button';
++import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
++import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
++import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
++import { Input } from '@/components/ui/input';
++import { Label } from '@/components/ui/label';
++import { Switch } from '@/components/ui/switch';
++import { Textarea } from '@/components/ui/textarea';
++import {
++    CreateMcpServerDocument,
++    DeleteMcpServerDocument,
++    McpServersDocument,
++    McpServerStatus,
++    UpdateMcpServerDocument,
++} from '@/graphql/types';
++
++interface EnvRow {
++    key: string;
++    value: string;
++}
++
++interface FormState {
++    argsText: string;
++    command: string;
++    disabled: boolean;
++    env: EnvRow[];
++    name: string;
++}
++
++type MCPServer = McpServerFragmentFragment;
++
++const emptyForm: FormState = { argsText: '', command: '', disabled: false, env: [], name: '' };
++
++const statusVariant: Record<McpServerStatus, 'green' | 'orange' | 'outline' | 'red'> = {
++    [McpServerStatus.Connected]: 'green',
++    [McpServerStatus.Disabled]: 'outline',
++    [McpServerStatus.Failed]: 'red',
++    [McpServerStatus.Unsupported]: 'orange',
++};
++
++export default function SettingsMCP() {
++    const { data, error, loading, refetch } = useQuery(McpServersDocument);
++    const [createServer] = useMutation(CreateMcpServerDocument);
++    const [updateServer] = useMutation(UpdateMcpServerDocument);
++    const [deleteServer] = useMutation(DeleteMcpServerDocument);
++
++    const [dialogOpen, setDialogOpen] = useState(false);
++    const [editingName, setEditingName] = useState<null | string>(null);
++    const [form, setForm] = useState<FormState>(emptyForm);
++    const [saving, setSaving] = useState(false);
++    const [pendingDelete, setPendingDelete] = useState<null | string>(null);
++
++    const servers = useMemo(() => data?.mcpServers ?? [], [data]);
++
++    const openCreate = useCallback(() => {
++        setEditingName(null);
++        setForm(emptyForm);
++        setDialogOpen(true);
++    }, []);
++
++    const openEdit = useCallback((server: MCPServer) => {
++        setEditingName(server.name);
++        setForm(serverToForm(server));
++        setDialogOpen(true);
++    }, []);
++
++    const handleSave = useCallback(async () => {
++        const input = formToInput(form);
++
++        if (!input.name) {
++            toast.error('A server name is required.');
++
++            return;
++        }
++
++        if (!input.command) {
++            toast.error('A stdio command is required.');
++
++            return;
++        }
++
++        setSaving(true);
++
++        try {
++            if (editingName) {
++                await updateServer({ variables: { input, name: editingName } });
++                toast.success(`Updated MCP server "${input.name}".`);
++            } else {
++                await createServer({ variables: { input } });
++                toast.success(`Added MCP server "${input.name}".`);
++            }
++
++            setDialogOpen(false);
++            await refetch();
++        } catch (err) {
++            toast.error(err instanceof Error ? err.message : 'Failed to save MCP server.');
++        } finally {
++            setSaving(false);
++        }
++    }, [createServer, editingName, form, refetch, updateServer]);
++
++    const handleDelete = useCallback(async () => {
++        if (!pendingDelete) {
++            return;
++        }
++
++        try {
++            await deleteServer({ variables: { name: pendingDelete } });
++            toast.success(`Removed MCP server "${pendingDelete}".`);
++            await refetch();
++        } catch (err) {
++            toast.error(err instanceof Error ? err.message : 'Failed to remove MCP server.');
++        } finally {
++            setPendingDelete(null);
++        }
++    }, [deleteServer, pendingDelete, refetch]);
++
++    const updateEnvRow = useCallback((index: number, patch: Partial<EnvRow>) => {
++        setForm((prev) => ({
++            ...prev,
++            env: prev.env.map((row, i) => (i === index ? { ...row, ...patch } : row)),
++        }));
++    }, []);
++
++    return (
++        <>
++            <AppHeader>
++                <AppHeaderContent>
++                    <AppHeaderTitle icon={<Server className="size-4 shrink-0" />}>MCP Servers</AppHeaderTitle>
++                </AppHeaderContent>
++                <AppHeaderActions>
++                    <AppHeaderAction
++                        icon={<Plus />}
++                        label="Add server"
++                        onClick={openCreate}
++                        variant="secondary"
++                    />
++                </AppHeaderActions>
++            </AppHeader>
++
++            <div className="p-4">
++                {loading ? (
++                    <LoadingState title="Loading MCP servers" />
++                ) : error ? (
++                    <ErrorState
++                        message={error.message}
++                        onRetry={() => void refetch()}
++                        title="Failed to load MCP servers"
++                    />
++                ) : servers.length === 0 ? (
++                    <Empty>
++                        <EmptyHeader>
++                            <EmptyMedia variant="icon">
++                                <Server />
++                            </EmptyMedia>
++                            <EmptyTitle>No MCP servers</EmptyTitle>
++                            <EmptyDescription>
++                                Add a Model Context Protocol server to give the agents its tools. Servers run as
++                                backend subprocesses over stdio.
++                            </EmptyDescription>
++                        </EmptyHeader>
++                        <EmptyContent>
++                            <Button onClick={openCreate}>
++                                <Plus />
++                                Add server
++                            </Button>
++                        </EmptyContent>
++                    </Empty>
++                ) : (
++                    <div className="grid gap-4 md:grid-cols-2">
++                        {servers.map((server) => (
++                            <Card key={server.name}>
++                                <CardHeader>
++                                    <div className="flex items-center justify-between gap-2">
++                                        <CardTitle className="truncate">{server.name}</CardTitle>
++                                        <Badge variant={statusVariant[server.status]}>{server.status}</Badge>
++                                    </div>
++                                    <CardDescription className="truncate font-mono text-xs">
++                                        {[server.command, ...server.args].join(' ') || server.url || '—'}
++                                    </CardDescription>
++                                </CardHeader>
++                                <CardContent className="space-y-3">
++                                    {server.error ? (
++                                        <p className="text-destructive text-sm break-words">{server.error}</p>
++                                    ) : null}
++                                    <p className="text-muted-foreground text-sm">
++                                        {server.status === McpServerStatus.Connected
++                                            ? `${server.tools.length} tool${server.tools.length === 1 ? '' : 's'}`
++                                            : 'No tools'}
++                                    </p>
++                                    {server.tools.length > 0 ? (
++                                        <div className="flex flex-wrap gap-1">
++                                            {server.tools.map((tool) => (
++                                                <Badge
++                                                    key={tool.name}
++                                                    variant="outline"
++                                                >
++                                                    {tool.name}
++                                                </Badge>
++                                            ))}
++                                        </div>
++                                    ) : null}
++                                    <div className="flex gap-2 pt-2">
++                                        <Button
++                                            onClick={() => openEdit(server)}
++                                            size="sm"
++                                            variant="outline"
++                                        >
++                                            <Pencil />
++                                            Edit
++                                        </Button>
++                                        <Button
++                                            onClick={() => setPendingDelete(server.name)}
++                                            size="sm"
++                                            variant="outline"
++                                        >
++                                            <Trash />
++                                            Remove
++                                        </Button>
++                                    </div>
++                                </CardContent>
++                            </Card>
++                        ))}
++                    </div>
++                )}
++            </div>
++
++            <Dialog
++                onOpenChange={setDialogOpen}
++                open={dialogOpen}
++            >
++                <DialogContent className="max-h-[90vh] overflow-y-auto">
++                    <DialogHeader>
++                        <DialogTitle>{editingName ? 'Edit MCP server' : 'Add MCP server'}</DialogTitle>
++                        <DialogDescription>
++                            Configure a stdio MCP server. The command runs as a backend subprocess; its tools become
++                            available to the agents.
++                        </DialogDescription>
++                    </DialogHeader>
++
++                    <div className="space-y-4">
++                        <div className="space-y-2">
++                            <Label htmlFor="mcp-name">Name</Label>
++                            <Input
++                                id="mcp-name"
++                                onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
++                                placeholder="filesystem"
++                                value={form.name}
++                            />
++                        </div>
++                        <div className="space-y-2">
++                            <Label htmlFor="mcp-command">Command</Label>
++                            <Input
++                                id="mcp-command"
++                                onChange={(e) => setForm((prev) => ({ ...prev, command: e.target.value }))}
++                                placeholder="npx"
++                                value={form.command}
++                            />
++                        </div>
++                        <div className="space-y-2">
++                            <Label htmlFor="mcp-args">Arguments (one per line)</Label>
++                            <Textarea
++                                id="mcp-args"
++                                onChange={(e) => setForm((prev) => ({ ...prev, argsText: e.target.value }))}
++                                placeholder={'-y\n@modelcontextprotocol/server-filesystem\n/opt/pentagi/data'}
++                                rows={4}
++                                value={form.argsText}
++                            />
++                        </div>
++                        <div className="space-y-2">
++                            <div className="flex items-center justify-between">
++                                <Label>Environment variables</Label>
++                                <Button
++                                    onClick={() => setForm((prev) => ({ ...prev, env: [...prev.env, { key: '', value: '' }] }))}
++                                    size="sm"
++                                    type="button"
++                                    variant="outline"
++                                >
++                                    <Plus />
++                                    Add
++                                </Button>
++                            </div>
++                            {form.env.map((row, index) => (
++                                 
++                                <div className="flex gap-2" key={index}>
++                                    <Input
++                                        onChange={(e) => updateEnvRow(index, { key: e.target.value })}
++                                        placeholder="KEY"
++                                        value={row.key}
++                                    />
++                                    <Input
++                                        onChange={(e) => updateEnvRow(index, { value: e.target.value })}
++                                        placeholder="value"
++                                        value={row.value}
++                                    />
++                                    <Button
++                                        onClick={() =>
++                                            setForm((prev) => ({
++                                                ...prev,
++                                                env: prev.env.filter((_, i) => i !== index),
++                                            }))
++                                        }
++                                        size="icon"
++                                        type="button"
++                                        variant="ghost"
++                                    >
++                                        <X />
++                                    </Button>
++                                </div>
++                            ))}
++                        </div>
++                        <div className="flex items-center justify-between">
++                            <Label htmlFor="mcp-disabled">Disabled</Label>
++                            <Switch
++                                checked={form.disabled}
++                                id="mcp-disabled"
++                                onCheckedChange={(checked) => setForm((prev) => ({ ...prev, disabled: checked }))}
++                            />
++                        </div>
++                    </div>
++
++                    <DialogFooter>
++                        <Button
++                            onClick={() => setDialogOpen(false)}
++                            variant="outline"
++                        >
++                            Cancel
++                        </Button>
++                        <Button
++                            disabled={saving}
++                            onClick={() => void handleSave()}
++                        >
++                            {editingName ? 'Save changes' : 'Add server'}
++                        </Button>
++                    </DialogFooter>
++                </DialogContent>
++            </Dialog>
++
++            <ConfirmationDialog
++                confirmText="Remove"
++                description="The server is removed from the configuration and disconnected. This cannot be undone."
++                handleConfirm={() => void handleDelete()}
++                handleOpenChange={(open) => !open && setPendingDelete(null)}
++                isOpen={pendingDelete !== null}
++                itemName={pendingDelete ?? undefined}
++                itemType="MCP server"
++                title="Remove MCP server"
++            />
++        </>
++    );
++}
++
++function formToInput(form: FormState): McpServerInput {
++    const args = form.argsText
++        .split('\n')
++        .map((line) => line.trim())
++        .filter((line) => line.length > 0);
++    const env = form.env
++        .map((row) => ({ key: row.key.trim(), value: row.value }))
++        .filter((row) => row.key.length > 0);
++
++    return {
++        args,
++        command: form.command.trim(),
++        disabled: form.disabled,
++        env,
++        name: form.name.trim(),
++    };
++}
++
++function serverToForm(server: MCPServer): FormState {
++    return {
++        argsText: server.args.join('\n'),
++        command: server.command,
++        disabled: server.disabled,
++        env: server.env.map((e) => ({ key: e.key, value: e.value })),
++        name: server.name,
++    };
++}
