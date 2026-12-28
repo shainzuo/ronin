@@ -1,0 +1,169 @@
+diff --git a/frontend/src/components/layouts/app/app-layout.tsx b/frontend/src/components/layouts/app/app-layout.tsx
+index d50f33f..19be53c 100644
+--- a/frontend/src/components/layouts/app/app-layout.tsx
++++ b/frontend/src/components/layouts/app/app-layout.tsx
+@@ -1,7 +1,26 @@
++import type { CSSProperties } from 'react';
++
+ import { Outlet } from 'react-router-dom';
+ 
++import { UsageStatusBar } from '@/components/shared/usage-status-bar';
++
++// Reserve the status bar's height (h-7 = 1.75rem) so the sidebar layouts, which
++// size their content column from --app-shell-h, sit above the bar instead of
++// behind it. The var is read by components/ui/sidebar (default 100svh elsewhere).
++const shellStyle = { '--app-shell-h': 'calc(100svh - 1.75rem)' } as CSSProperties;
++
+ function AppLayout() {
+-    return <Outlet />;
++    return (
++        <div
++            className="flex h-svh flex-col"
++            style={shellStyle}
++        >
++            <div className="min-h-0 flex-1 overflow-hidden">
++                <Outlet />
++            </div>
++            <UsageStatusBar />
++        </div>
++    );
+ }
+ 
+ export default AppLayout;
+diff --git a/frontend/src/components/shared/usage-status-bar.tsx b/frontend/src/components/shared/usage-status-bar.tsx
+new file mode 100644
+index 0000000..14e8f79
+--- /dev/null
++++ b/frontend/src/components/shared/usage-status-bar.tsx
+@@ -0,0 +1,100 @@
++import { useQuery } from '@apollo/client/react';
++import { ArrowDown, ArrowUp, Sigma } from 'lucide-react';
++import { useMatch } from 'react-router-dom';
++
++import { Separator } from '@/components/ui/separator';
++import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
++import { UsageStatsByFlowDocument, type UsageStatsFragmentFragment, UsageStatsTotalDocument } from '@/graphql/types';
++import { cn } from '@/lib/utils';
++import { formatCost, formatNumber, formatTokenCount } from '@/lib/utils/format';
++
++// No usage subscription exists on the backend, so the bar polls; the ceiling the
++// numbers approach is AGENT_COST_LIMIT_USD, enforced server-side per flow.
++const POLL_INTERVAL_MS = 10_000;
++
++export function UsageStatusBar({ className }: { className?: string }) {
++    const flowMatch = useMatch('/flows/:flowId');
++    const rawFlowId = flowMatch?.params.flowId;
++    const flowId = rawFlowId && /^\d+$/.test(rawFlowId) ? rawFlowId : undefined;
++
++    const { data: totalData } = useQuery(UsageStatsTotalDocument, {
++        fetchPolicy: 'cache-and-network',
++        pollInterval: POLL_INTERVAL_MS,
++    });
++    const { data: flowData } = useQuery(UsageStatsByFlowDocument, {
++        fetchPolicy: 'cache-and-network',
++        pollInterval: POLL_INTERVAL_MS,
++        skip: !flowId,
++        variables: { flowId: flowId ?? '' },
++    });
++
++    return (
++        <TooltipProvider delayDuration={200}>
++            <footer
++                className={cn(
++                    'bg-background text-muted-foreground relative z-20 flex h-7 shrink-0 items-center justify-end gap-3 border-t px-3 text-[11px]',
++                    className,
++                )}
++                data-slot="usage-status-bar"
++            >
++                {flowId ? (
++                    <>
++                        <UsageGroup
++                            label="Current session"
++                            stats={flowData?.usageStatsByFlow}
++                        />
++                        <Separator
++                            className="h-3.5"
++                            orientation="vertical"
++                        />
++                    </>
++                ) : null}
++                <UsageGroup
++                    label="Global"
++                    stats={totalData?.usageStatsTotal}
++                />
++            </footer>
++        </TooltipProvider>
++    );
++}
++
++function UsageGroup({ label, stats }: { label: string; stats?: null | UsageStatsFragmentFragment }) {
++    const tokensIn = stats?.totalUsageIn ?? 0;
++    const tokensOut = stats?.totalUsageOut ?? 0;
++    const total = tokensIn + tokensOut;
++    const cost = (stats?.totalUsageCostIn ?? 0) + (stats?.totalUsageCostOut ?? 0);
++
++    return (
++        <div className="flex items-center gap-2">
++            <span className="text-muted-foreground/70 text-[10px] font-medium tracking-wide uppercase">{label}</span>
++            <Tooltip>
++                <TooltipTrigger asChild>
++                    <div className="text-muted-foreground flex items-center gap-2 font-mono tabular-nums">
++                        <span className="flex items-center gap-0.5">
++                            <ArrowUp className="size-3 shrink-0" />
++                            {formatTokenCount(tokensIn)}
++                        </span>
++                        <span className="flex items-center gap-0.5">
++                            <ArrowDown className="size-3 shrink-0" />
++                            {formatTokenCount(tokensOut)}
++                        </span>
++                        <span className="flex items-center gap-0.5">
++                            <Sigma className="size-3 shrink-0" />
++                            {formatTokenCount(total)}
++                        </span>
++                        <span className="text-foreground">{formatCost(cost)}</span>
++                    </div>
++                </TooltipTrigger>
++                <TooltipContent
++                    className="font-mono text-xs"
++                    side="top"
++                >
++                    <div>Input: {formatNumber(tokensIn)} tokens</div>
++                    <div>Output: {formatNumber(tokensOut)} tokens</div>
++                    <div>Total: {formatNumber(total)} tokens</div>
++                    <div>Cost: {formatCost(cost)}</div>
++                </TooltipContent>
++            </Tooltip>
++        </div>
++    );
++}
+diff --git a/frontend/src/components/ui/sidebar.tsx b/frontend/src/components/ui/sidebar.tsx
+index 48983eb..0ff517a 100644
+--- a/frontend/src/components/ui/sidebar.tsx
++++ b/frontend/src/components/ui/sidebar.tsx
+@@ -128,7 +128,7 @@ function Sidebar({
+             {/* This is what handles the sidebar gap on desktop */}
+             <div
+                 className={cn(
+-                    'relative h-svh w-(--sidebar-width) bg-transparent transition-[width] duration-200 ease-linear',
++                    'relative h-[var(--app-shell-h,100svh)] w-(--sidebar-width) bg-transparent transition-[width] duration-200 ease-linear',
+                     'group-data-[collapsible=offcanvas]:w-0',
+                     'group-data-[side=right]:rotate-180',
+                     variant === 'floating' || variant === 'inset'
+@@ -271,7 +271,7 @@ function SidebarInset({ className, ...props }: React.ComponentProps<'main'>) {
+     return (
+         <main
+             className={cn(
+-                'bg-background relative flex min-h-svh flex-1 flex-col',
++                'bg-background relative flex min-h-[var(--app-shell-h,100svh)] flex-1 flex-col',
+                 'max-w-[100vw]',
+                 'md:peer-data-[state=expanded]:max-w-[calc(100vw-var(--sidebar-width))]',
+                 'md:peer-data-[state=collapsed]:max-w-[100vw]',
+@@ -400,7 +400,7 @@ function SidebarProvider({
+             <TooltipProvider delayDuration={0}>
+                 <div
+                     className={cn(
+-                        'group/sidebar-wrapper has-data-[variant=inset]:bg-sidebar flex min-h-svh w-full',
++                        'group/sidebar-wrapper has-data-[variant=inset]:bg-sidebar flex min-h-[var(--app-shell-h,100svh)] w-full',
+                         className,
+                     )}
+                     style={

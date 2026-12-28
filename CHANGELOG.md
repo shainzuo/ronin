@@ -3,6 +3,33 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.10.0] - 2026-12-28
+### Added
+- Live cost/token status bar: a persistent bottom bar across the authenticated
+  app showing per-session (current flow) and global token usage — input, output,
+  Σ total — plus a running $ cost, updating as a flow runs
+  (core/patches/0010-usage-status-bar.patch). **Why:** cost was only visible on
+  the flow dashboard as a static snapshot; operators wanted an always-on meter,
+  and v0.8.0's `AGENT_COST_LIMIT_USD` ceiling now gives those numbers something
+  to count toward. Frontend-only, additive.
+  - New `components/shared/usage-status-bar.tsx` reuses the existing
+    `usageStatsTotal` and `usageStatsByFlow` GraphQL queries (no schema change,
+    no codegen) and the `formatTokenCount` / `formatCost` helpers; a hover
+    tooltip gives exact figures. "Current session" tracks the flow in the URL
+    (`/flows/:flowId`) and polls every 10s, because the backend exposes no usage
+    subscription.
+  - `components/layouts/app/app-layout.tsx` mounts the bar beneath the router
+    outlet and sets `--app-shell-h: calc(100svh - 1.75rem)`; the sidebar
+    primitive (`components/ui/sidebar.tsx`) now sizes its content column from
+    that var (default `100svh` elsewhere) so the sticky-bottom flow/assistant
+    composers sit above the bar, not behind it.
+  - Clean-room generic UI capability (a usage meter is standard product
+    practice); no CSI/CAI branding, assets or source. No Dockerfile change, no
+    DB migration — goose stays at the pin (20260722). Verified: typecheck + lint
+    + prettier clean; built `ronin:internal` (upstream bfe9bf15, migration
+    20260722) and deployed on 2026-12-28, the served bundle renders the bar and
+    the container is healthy.
+
 ## [0.9.0] - 2026-12-28
 ### Added
 - Native `http_request` tool for the pentester agent
