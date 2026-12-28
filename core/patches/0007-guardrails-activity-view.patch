@@ -1,0 +1,252 @@
+diff --git a/backend/pkg/guardrails/guardrails.go b/backend/pkg/guardrails/guardrails.go
+index e46e908..08e4f19 100644
+--- a/backend/pkg/guardrails/guardrails.go
++++ b/backend/pkg/guardrails/guardrails.go
+@@ -24,6 +24,12 @@ const (
+ 	KindSecretLeak = "secret_leak"
+ )
+ 
++// LogMarker opens the operator message-log line that surfaces a trip. The flow UI
++// matches this prefix to render a trip as a distinct card and to drive its
++// guardrail filter; the rest of the line is kind|action|tool|rule, rule last
++// because a rule (an injection regex) may itself contain the delimiter.
++const LogMarker = "⟦guardrail⟧"
++
+ // InjectionNotice replaces withheld content in block mode. It tells the agent the
+ // content was untrusted without echoing the suspicious text.
+ const InjectionNotice = "[guardrail] The content returned by this tool was withheld: it contained " +
+diff --git a/backend/pkg/tools/executor.go b/backend/pkg/tools/executor.go
+index 154dfe8..9e30df5 100644
+--- a/backend/pkg/tools/executor.go
++++ b/backend/pkg/tools/executor.go
+@@ -469,6 +469,16 @@ func (ce *customExecutor) logGuardrailTrip(ctx context.Context, id, name string,
+ 		"guardrail_rule":   trip.Rule,
+ 		"guardrail_action": action,
+ 	})).Warn("guardrail tripped")
++
++	// Surface the trip on the operator-visible message log. msglogs are a display
++	// stream, never read back into agent context, so this cannot steer the model;
++	// it reuses the advice type to add no enum value and keep the deploy schema-safe
++	// against the pinned migration. Persist on a detached context: an outbound block
++	// trips while the tool call's context is unwinding, and the audit line must land.
++	msg := fmt.Sprintf("%s %s|%s|%s|%s", guardrails.LogMarker, trip.Kind, action, name, trip.Rule)
++	if _, err := ce.mlp.PutMsg(context.WithoutCancel(ctx), database.MsglogTypeAdvice, ce.taskID, ce.subtaskID, 0, "", msg); err != nil {
++		logrus.WithContext(ctx).WithError(err).Warn("failed to surface guardrail trip on operator message log")
++	}
+ }
+ 
+ func truncateResult(result string) string {
+diff --git a/frontend/src/features/flows/messages/flow-automation-messages.tsx b/frontend/src/features/flows/messages/flow-automation-messages.tsx
+index 0aa1d78..d726916 100644
+--- a/frontend/src/features/flows/messages/flow-automation-messages.tsx
++++ b/frontend/src/features/flows/messages/flow-automation-messages.tsx
+@@ -1,5 +1,5 @@
+ import { zodResolver } from '@hookform/resolvers/zod';
+-import { ChevronDown, Inbox, ListFilter, Search, X } from 'lucide-react';
++import { ChevronDown, Inbox, ListFilter, Search, ShieldAlert, X } from 'lucide-react';
+ import { useEffect, useMemo, useState } from 'react';
+ import { useForm } from 'react-hook-form';
+ import { useDebouncedCallback } from 'use-debounce';
+@@ -16,6 +16,7 @@ import { useFlow } from '@/providers/flow-provider';
+ 
+ import { FlowForm, type FlowFormValues } from '../flow-form';
+ import FlowTasksDropdown from '../flow-tasks-dropdown';
++import { isGuardrailLog } from './flow-guardrail';
+ import FlowMessage from './flow-message';
+ 
+ interface FlowAutomationMessagesProps {
+@@ -40,6 +41,9 @@ function FlowAutomationMessages({ className }: FlowAutomationMessagesProps) {
+     const [debouncedSearchValue, setDebouncedSearchValue] = useState('');
+     const [isSubmitting, setIsSubmitting] = useState(false);
+     const [isCanceling, setIsCanceling] = useState(false);
++    const [showGuardrailsOnly, setShowGuardrailsOnly] = useState(false);
++
++    const guardrailCount = useMemo(() => logs.filter((log) => isGuardrailLog(log)).length, [logs]);
+ 
+     const { containerRef, endRef, hasNewMessages, isScrolledToBottom, scrollToEnd } = useAutoScroll(logs, flowId);
+ 
+@@ -84,6 +88,7 @@ function FlowAutomationMessages({ className }: FlowAutomationMessagesProps) {
+             search: '',
+         });
+         setDebouncedSearchValue('');
++        setShowGuardrailsOnly(false);
+         debouncedUpdateSearch.cancel();
+     }, [flowId, form, debouncedUpdateSearch]);
+ 
+@@ -91,8 +96,8 @@ function FlowAutomationMessages({ className }: FlowAutomationMessagesProps) {
+         const hasSearch = !!searchValue.trim();
+         const hasTaskFilters = !!(filter?.taskIds?.length || filter?.subtaskIds?.length);
+ 
+-        return hasSearch || hasTaskFilters;
+-    }, [searchValue, filter]);
++        return hasSearch || hasTaskFilters || showGuardrailsOnly;
++    }, [searchValue, filter, showGuardrailsOnly]);
+ 
+     const filteredLogs = useMemo(() => {
+         const search = debouncedSearchValue.toLowerCase().trim();
+@@ -125,8 +130,12 @@ function FlowAutomationMessages({ className }: FlowAutomationMessagesProps) {
+             });
+         }
+ 
++        if (showGuardrailsOnly) {
++            filtered = filtered.filter((log) => isGuardrailLog(log));
++        }
++
+         return filtered;
+-    }, [logs, debouncedSearchValue, filter]);
++    }, [logs, debouncedSearchValue, filter, showGuardrailsOnly]);
+ 
+     const placeholder = useMemo(() => {
+         if (!flowId) {
+@@ -186,6 +195,7 @@ function FlowAutomationMessages({ className }: FlowAutomationMessagesProps) {
+             search: '',
+         });
+         setDebouncedSearchValue('');
++        setShowGuardrailsOnly(false);
+         debouncedUpdateSearch.cancel();
+     };
+ 
+@@ -244,6 +254,22 @@ function FlowAutomationMessages({ className }: FlowAutomationMessagesProps) {
+                                 </FormControl>
+                             )}
+                         />
++                        {guardrailCount > 0 && (
++                            <Button
++                                aria-label="Show guardrail activity only"
++                                aria-pressed={showGuardrailsOnly}
++                                className="relative shrink-0"
++                                onClick={() => setShowGuardrailsOnly((prev) => !prev)}
++                                size="icon"
++                                type="button"
++                                variant={showGuardrailsOnly ? 'default' : 'outline'}
++                            >
++                                <ShieldAlert />
++                                <span className="bg-primary text-primary-foreground absolute -top-1.5 -right-1.5 flex size-4 items-center justify-center rounded-full text-[10px] leading-none">
++                                    {guardrailCount}
++                                </span>
++                            </Button>
++                        )}
+                     </div>
+                 </Form>
+             </div>
+diff --git a/frontend/src/features/flows/messages/flow-guardrail.ts b/frontend/src/features/flows/messages/flow-guardrail.ts
+new file mode 100644
+index 0000000..b2681b0
+--- /dev/null
++++ b/frontend/src/features/flows/messages/flow-guardrail.ts
+@@ -0,0 +1,34 @@
++import type { MessageLogFragmentFragment } from '@/graphql/types';
++
++// Mirrors guardrails.LogMarker in the backend. A guardrail trip is surfaced as an
++// ordinary message-log line (advice type) opened by this marker, followed by
++// kind|action|tool|rule. rule is last because an injection rule is a regex and may
++// contain the delimiter; everything after the third pipe is the rule.
++export const GUARDRAIL_LOG_MARKER = '⟦guardrail⟧';
++
++export interface GuardrailTrip {
++    action: string;
++    kind: string;
++    rule: string;
++    tool: string;
++}
++
++export function isGuardrailLog(log: Pick<MessageLogFragmentFragment, 'message'>): boolean {
++    return log.message.startsWith(GUARDRAIL_LOG_MARKER);
++}
++
++export function parseGuardrailLog(message: string): GuardrailTrip | null {
++    if (!message.startsWith(GUARDRAIL_LOG_MARKER)) {
++        return null;
++    }
++
++    const rest = message.slice(GUARDRAIL_LOG_MARKER.length).trim();
++    const [kind = '', action = '', tool = '', ...ruleParts] = rest.split('|');
++
++    return {
++        action: action.trim(),
++        kind: kind.trim(),
++        rule: ruleParts.join('|').trim(),
++        tool: tool.trim(),
++    };
++}
+diff --git a/frontend/src/features/flows/messages/flow-message.tsx b/frontend/src/features/flows/messages/flow-message.tsx
+index e11e4a7..df1d965 100644
+--- a/frontend/src/features/flows/messages/flow-message.tsx
++++ b/frontend/src/features/flows/messages/flow-message.tsx
+@@ -1,4 +1,4 @@
+-import { Copy } from 'lucide-react';
++import { Copy, ShieldAlert } from 'lucide-react';
+ import { memo, useCallback, useMemo, useState } from 'react';
+ 
+ import type { AssistantLogFragmentFragment, MessageLogFragmentFragment } from '@/graphql/types';
+@@ -10,8 +10,9 @@ import { MessageLogType, ResultFormat } from '@/graphql/types';
+ import { copyMessageToClipboard } from '@/lib/clipboard';
+ import { matchesSearchTerm } from '@/lib/text-filter';
+ import { cn } from '@/lib/utils';
+-import { formatDate } from '@/lib/utils/format';
++import { formatDate, formatName } from '@/lib/utils/format';
+ 
++import { parseGuardrailLog } from './flow-guardrail';
+ import FlowMessageTypeIcon from './flow-message-type-icon';
+ 
+ interface FlowMessageProps {
+@@ -22,6 +23,7 @@ interface FlowMessageProps {
+ function FlowMessage({ log, searchValue = '' }: FlowMessageProps) {
+     const { createdAt, message, result, resultFormat = ResultFormat.Plain, thinking, type } = log;
+     const isReportMessage = type === MessageLogType.Report;
++    const guardrail = useMemo(() => parseGuardrailLog(message), [message]);
+ 
+     const searchChecks = useMemo(() => {
+         const trimmedSearch = searchValue.trim();
+@@ -143,6 +145,51 @@ function FlowMessage({ log, searchValue = '' }: FlowMessageProps) {
+         );
+     };
+ 
++    if (guardrail) {
++        const blocked = guardrail.action === 'blocked';
++
++        return (
++            <div className="flex flex-col items-start">
++                <div
++                    className={cn(
++                        'flex max-w-[90%] items-start gap-2 rounded-xl border p-3 shadow-sm',
++                        blocked ? 'border-destructive/40 bg-destructive/10' : 'border-amber-500/40 bg-amber-500/10',
++                    )}
++                >
++                    <ShieldAlert
++                        className={cn('mt-0.5 size-4 shrink-0', blocked ? 'text-destructive' : 'text-amber-600')}
++                    />
++                    <div className="flex flex-col gap-1">
++                        <div className="flex items-center gap-2 text-sm font-medium">
++                            <span>Guardrail {blocked ? 'blocked' : 'flagged'}</span>
++                            {guardrail.kind && (
++                                <span className="text-muted-foreground text-xs">{formatName(guardrail.kind)}</span>
++                            )}
++                        </div>
++                        {guardrail.tool && (
++                            <div className="text-muted-foreground text-xs wrap-break-word">{guardrail.tool}</div>
++                        )}
++                        {guardrail.rule && (
++                            <div className="text-muted-foreground/70 font-mono text-xs wrap-break-word">
++                                {guardrail.rule}
++                            </div>
++                        )}
++                    </div>
++                </div>
++                <div className="text-muted-foreground mt-1 flex items-center gap-1 px-1 text-xs">
++                    <ShieldAlert className="size-3 shrink-0" />
++                    <span className="text-muted-foreground/50">{formatDate(new Date(createdAt))}</span>
++                    <span
++                        className="text-muted-foreground/50"
++                        data-slot="flow-message-id"
++                    >
++                        {log.id}
++                    </span>
++                </div>
++            </div>
++        );
++    }
++
+     return (
+         <div className={`flex flex-col ${type === MessageLogType.Input ? 'items-end' : 'items-start'}`}>
+             <div

@@ -20,6 +20,31 @@ moves and patch/client changes so any shipped image is traceable.
   - `.gitignore`: ignore the private RE intake ledger (`docs/rea-intake/`,
     `*.intake.local.md`) and editor `*.bak` backups.
 
+## [0.7.0] - 2026-12-28
+### Added
+- Guardrails activity / trips view: guardrail trips are now surfaced to the
+  operator (core/patches/0007-guardrails-activity-view.patch). Every trip —
+  prompt-injection flagged/blocked inbound, secret-leak flagged/blocked outbound —
+  is written to the flow's operator message log and rendered in the flow UI as a
+  distinct card (shield, amber for *flagged*, red for *blocked*, with the tool and
+  the rule that matched). A **Guardrails** toggle in the flow header filters the
+  stream to trips only — the trips view — with a live count. **Why:** in `warn`
+  mode (the default action) a trip previously left no operator-visible trace at
+  all; a security control the operator cannot see is not auditable.
+- **Design — no migration.** Trips reuse the existing `advice` message-log type
+  and the existing `messageLogAdded` subscription: no new table and no new enum
+  value, so the live DB's goose level stays equal to the pinned `MIGRATION_LEVEL`
+  (20260722) and the deploy is schema-safe. Message logs are a display stream and
+  are never read back into agent context, so surfacing a trip cannot steer the
+  model. The single surfacing point is the trip choke point in the tool executor,
+  so an outbound block (which returns before any tool-call row is written) is
+  recorded too. A stable line marker (`⟦guardrail⟧ kind|action|tool|rule`) lets
+  the frontend recognise, parse and filter a trip; the backend constant and the
+  frontend parser are kept in step.
+- Clean-room reimplementation: original code in Ronin's patterns. The ported
+  behaviour is the generic capability of surfacing agent-safety events to an
+  operator timeline with a dedicated filter; no third-party source was copied.
+
 ## [0.6.0] - 2026-12-28
 ### Added
 - Agent guardrails: an optional, off-by-default safety layer that screens the
