@@ -1,0 +1,861 @@
+diff --git a/.env.example b/.env.example
+index b032910..c267517 100644
+--- a/.env.example
++++ b/.env.example
+@@ -209,6 +209,15 @@ MAX_LIMITED_AGENT_TOOL_CALLS=
+ # CE only: the Enterprise planner plans every subtask itself and ignores this
+ AGENT_PLANNING_STEP_ENABLED=
+ 
++## Model Context Protocol (MCP) client — lets pentester/coder agents call tools on external MCP servers.
++## OFF by default. A stdio server runs as a subprocess on the backend host, OUTSIDE the agent sandbox:
++## only add servers you trust. MCP_SERVERS is inline JSON in mcp.json shape ({"mcpServers":{...}});
++## MCP_SERVERS_CONFIG_PATH points to a file of the same shape, read when MCP_SERVERS is empty.
++MCP_ENABLED=
++MCP_SERVERS=
++MCP_SERVERS_CONFIG_PATH=
++MCP_CALL_TIMEOUT=
++
+ ## HTTP proxy for every backend LLM, embedding, search and update-check call (local endpoints included);
+ ## sandboxes, the scraper and Graphiti do not use it
+ PROXY_URL=
+diff --git a/backend/pkg/config/config.go b/backend/pkg/config/config.go
+index c2517b3..051d332 100644
+--- a/backend/pkg/config/config.go
++++ b/backend/pkg/config/config.go
+@@ -334,11 +334,29 @@ type Config struct {
+ 	DatabaseExtensionsSchema     string `env:"DATABASE_EXTENSIONS_SCHEMA" envDefault:""`
+ 	DatabaseSearchPathViaOptions bool   `env:"DATABASE_SEARCH_PATH_VIA_OPTIONS" envDefault:"false"`
+ 
++	// === Model Context Protocol (MCP) client ===
++	// Off by default. A configured stdio MCP server runs as a subprocess on the
++	// backend host, outside the agent's Docker sandbox, so it is operator-only.
++	// MCPServers is inline JSON (mcp.json shape); MCPServersConfigPath is a file
++	// of the same shape, read when MCPServers is empty.
++	MCPEnabled           bool   `env:"MCP_ENABLED" envDefault:"false"`
++	MCPServers           string `env:"MCP_SERVERS"`
++	MCPServersConfigPath string `env:"MCP_SERVERS_CONFIG_PATH"`
++	MCPCallTimeout       int    `env:"MCP_CALL_TIMEOUT" envDefault:"60"`
++
+ 	// PgxPool is the shared pgxpool.Pool for all pgvector stores. Populated by
+ 	// main after pool creation; NOT sourced from environment variables.
+ 	PgxPool *pgxpool.Pool `env:"-"`
+ }
+ 
++// MCPCallTimeoutDuration is the per-call and connect timeout for MCP servers.
++func (c *Config) MCPCallTimeoutDuration() time.Duration {
++	if c.MCPCallTimeout <= 0 {
++		return 60 * time.Second
++	}
++	return time.Duration(c.MCPCallTimeout) * time.Second
++}
++
+ func NewConfig() (*Config, error) {
+ 	_ = godotenv.Load()
+ 
+diff --git a/backend/pkg/config/config_test.go b/backend/pkg/config/config_test.go
+index cd0f653..0357c70 100644
+--- a/backend/pkg/config/config_test.go
++++ b/backend/pkg/config/config_test.go
+@@ -168,6 +168,7 @@ func clearConfigEnv(t *testing.T) {
+ 		"EXECUTION_MONITOR_ENABLED", "EXECUTION_MONITOR_SAME_TOOL_LIMIT", "EXECUTION_MONITOR_TOTAL_TOOL_LIMIT",
+ 		"MAX_GENERAL_AGENT_TOOL_CALLS", "MAX_LIMITED_AGENT_TOOL_CALLS",
+ 		"AGENT_PLANNING_STEP_ENABLED",
++		"MCP_ENABLED", "MCP_SERVERS", "MCP_SERVERS_CONFIG_PATH", "MCP_CALL_TIMEOUT",
+ 	}
+ 	for _, v := range envVars {
+ 		t.Setenv(v, "")
+diff --git a/backend/pkg/mcp/client.go b/backend/pkg/mcp/client.go
+new file mode 100644
+index 0000000..24bb37b
+--- /dev/null
++++ b/backend/pkg/mcp/client.go
+@@ -0,0 +1,279 @@
++// Package mcp is a minimal Model Context Protocol (MCP) client for Ronin.
++//
++// It speaks JSON-RPC 2.0 over an MCP server's stdio transport (newline-delimited
++// JSON on the subprocess's stdin/stdout) and exposes the server's tools so the
++// agents can call them like any built-in tool. This is the stdio-first cut; the
++// HTTP/SSE transport is intentionally not implemented here.
++//
++// Clean-room note: this is an original Go implementation written against the open
++// MCP wire protocol. No third-party MCP client source is vendored.
++package mcp
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"os"
++	"os/exec"
++	"sync"
++)
++
++// protocolVersion is the MCP protocol revision we advertise at initialize.
++const protocolVersion = "2024-11-05"
++
++type rpcRequest struct {
++	JSONRPC string `json:"jsonrpc"`
++	ID      int64  `json:"id"`
++	Method  string `json:"method"`
++	Params  any    `json:"params,omitempty"`
++}
++
++type rpcNotification struct {
++	JSONRPC string `json:"jsonrpc"`
++	Method  string `json:"method"`
++	Params  any    `json:"params,omitempty"`
++}
++
++// rpcMessage is a superset used for READING: a reply has an id plus result/error,
++// while a server-initiated request/notification carries a method (and is skipped).
++type rpcMessage struct {
++	JSONRPC string          `json:"jsonrpc"`
++	ID      *int64          `json:"id"`
++	Method  string          `json:"method"`
++	Result  json.RawMessage `json:"result"`
++	Error   *rpcError       `json:"error"`
++}
++
++type rpcError struct {
++	Code    int    `json:"code"`
++	Message string `json:"message"`
++}
++
++func (e *rpcError) Error() string { return fmt.Sprintf("mcp rpc error %d: %s", e.Code, e.Message) }
++
++// ToolDescriptor is one tool as advertised by tools/list.
++type ToolDescriptor struct {
++	Name        string          `json:"name"`
++	Description string          `json:"description"`
++	InputSchema json.RawMessage `json:"inputSchema"`
++}
++
++type listToolsResult struct {
++	Tools []ToolDescriptor `json:"tools"`
++}
++
++type contentBlock struct {
++	Type string `json:"type"`
++	Text string `json:"text"`
++}
++
++// CallResult is the outcome of tools/call: concatenated text content and the
++// server's own error flag (a tool-level error, distinct from a transport error).
++type CallResult struct {
++	Text    string
++	IsError bool
++}
++
++// Client is a synchronous MCP stdio client. One request is in flight at a time,
++// guarded by mu; replies are matched by id and server notifications are skipped.
++type Client struct {
++	cmd    *exec.Cmd
++	stdin  io.WriteCloser
++	stdout *bufio.Reader
++
++	mu     sync.Mutex
++	seq    int64
++	closed bool
++}
++
++// NewClient spawns the server subprocess and performs the initialize handshake.
++// env entries are "KEY=VALUE" appended to the current environment.
++func NewClient(ctx context.Context, command string, args []string, env []string) (*Client, error) {
++	cmd := exec.Command(command, args...)
++	cmd.Env = append(os.Environ(), env...)
++	cmd.Stderr = io.Discard // server logs on stderr are not part of the protocol
++
++	stdin, err := cmd.StdinPipe()
++	if err != nil {
++		return nil, fmt.Errorf("stdin pipe: %w", err)
++	}
++	stdout, err := cmd.StdoutPipe()
++	if err != nil {
++		return nil, fmt.Errorf("stdout pipe: %w", err)
++	}
++	if err := cmd.Start(); err != nil {
++		return nil, fmt.Errorf("start %q: %w", command, err)
++	}
++
++	c := &Client{cmd: cmd, stdin: stdin, stdout: bufio.NewReaderSize(stdout, 1<<20)}
++
++	if err := c.initialize(ctx); err != nil {
++		c.Close()
++		return nil, err
++	}
++	return c, nil
++}
++
++func (c *Client) initialize(ctx context.Context) error {
++	params := map[string]any{
++		"protocolVersion": protocolVersion,
++		"capabilities":    map[string]any{},
++		"clientInfo":      map[string]any{"name": "ronin", "version": "1.0.0"},
++	}
++	if err := c.call(ctx, "initialize", params, nil); err != nil {
++		return fmt.Errorf("initialize: %w", err)
++	}
++	// Per the spec the client confirms with an initialized notification.
++	return c.notify("notifications/initialized", map[string]any{})
++}
++
++// ListTools returns the tools advertised by the server.
++func (c *Client) ListTools(ctx context.Context) ([]ToolDescriptor, error) {
++	var res listToolsResult
++	if err := c.call(ctx, "tools/list", map[string]any{}, &res); err != nil {
++		return nil, err
++	}
++	return res.Tools, nil
++}
++
++// CallTool invokes a tool. arguments is the raw JSON object from the model; an
++// empty/omitted arguments payload is sent as an empty object.
++func (c *Client) CallTool(ctx context.Context, name string, arguments json.RawMessage) (CallResult, error) {
++	var args any = map[string]any{}
++	if len(bytes.TrimSpace(arguments)) > 0 {
++		if err := json.Unmarshal(arguments, &args); err != nil {
++			return CallResult{}, fmt.Errorf("invalid arguments: %w", err)
++		}
++	}
++	var raw struct {
++		Content []contentBlock `json:"content"`
++		IsError bool           `json:"isError"`
++	}
++	if err := c.call(ctx, "tools/call", map[string]any{"name": name, "arguments": args}, &raw); err != nil {
++		return CallResult{}, err
++	}
++	var sb bytes.Buffer
++	for _, b := range raw.Content {
++		if b.Type == "text" {
++			if sb.Len() > 0 {
++				sb.WriteByte('\n')
++			}
++			sb.WriteString(b.Text)
++		}
++	}
++	return CallResult{Text: sb.String(), IsError: raw.IsError}, nil
++}
++
++// call writes a request and blocks until the matching reply arrives or ctx is
++// done. On ctx cancellation the client is closed (the subprocess killed) so no
++// orphaned reader races a later call — a timed-out server simply drops out.
++func (c *Client) call(ctx context.Context, method string, params any, out any) error {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if c.closed {
++		return fmt.Errorf("mcp client is closed")
++	}
++
++	c.seq++
++	id := c.seq
++	if err := c.writeJSON(rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params}); err != nil {
++		return err
++	}
++
++	type result struct {
++		msg *rpcMessage
++		err error
++	}
++	ch := make(chan result, 1)
++	go func() {
++		for {
++			msg, err := c.readMessage()
++			if err != nil {
++				ch <- result{nil, err}
++				return
++			}
++			if msg == nil || msg.Method != "" { // blank line or server request/notification
++				continue
++			}
++			if msg.ID == nil || *msg.ID != id {
++				continue
++			}
++			ch <- result{msg, nil}
++			return
++		}
++	}()
++
++	select {
++	case <-ctx.Done():
++		c.closeLocked()
++		return ctx.Err()
++	case r := <-ch:
++		if r.err != nil {
++			return r.err
++		}
++		if r.msg.Error != nil {
++			return r.msg.Error
++		}
++		if out != nil && len(r.msg.Result) > 0 {
++			return json.Unmarshal(r.msg.Result, out)
++		}
++		return nil
++	}
++}
++
++func (c *Client) notify(method string, params any) error {
++	return c.writeJSON(rpcNotification{JSONRPC: "2.0", Method: method, Params: params})
++}
++
++func (c *Client) writeJSON(v any) error {
++	data, err := json.Marshal(v)
++	if err != nil {
++		return err
++	}
++	data = append(data, '\n')
++	if _, err := c.stdin.Write(data); err != nil {
++		return fmt.Errorf("write: %w", err)
++	}
++	return nil
++}
++
++func (c *Client) readMessage() (*rpcMessage, error) {
++	line, err := c.stdout.ReadBytes('\n')
++	if err != nil {
++		return nil, err
++	}
++	line = bytes.TrimSpace(line)
++	if len(line) == 0 {
++		return nil, nil
++	}
++	var msg rpcMessage
++	if err := json.Unmarshal(line, &msg); err != nil {
++		// Not a frame we model (or a partial log line) — skip rather than fail.
++		return nil, nil
++	}
++	return &msg, nil
++}
++
++// Close terminates the subprocess and releases its pipes. Safe to call twice.
++func (c *Client) Close() {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.closeLocked()
++}
++
++func (c *Client) closeLocked() {
++	if c.closed {
++		return
++	}
++	c.closed = true
++	if c.stdin != nil {
++		_ = c.stdin.Close()
++	}
++	if c.cmd != nil && c.cmd.Process != nil {
++		_ = c.cmd.Process.Kill()
++		go func(cmd *exec.Cmd) { _ = cmd.Wait() }(c.cmd) // reap without blocking
++	}
++}
+diff --git a/backend/pkg/mcp/client_test.go b/backend/pkg/mcp/client_test.go
+new file mode 100644
+index 0000000..c91b2ed
+--- /dev/null
++++ b/backend/pkg/mcp/client_test.go
+@@ -0,0 +1,110 @@
++package mcp
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"encoding/json"
++	"os"
++	"testing"
++	"time"
++)
++
++// TestHelperProcess is not a real test: NewClient re-execs the test binary with
++// GO_MCP_FAKE=1 so it behaves as a minimal stdio MCP server. It writes only
++// protocol frames to stdout and exits before the test runner prints anything.
++func TestHelperProcess(t *testing.T) {
++	if os.Getenv("GO_MCP_FAKE") != "1" {
++		return
++	}
++	in := bufio.NewReader(os.Stdin)
++	for {
++		line, err := in.ReadBytes('\n')
++		if err != nil {
++			os.Exit(0)
++		}
++		line = bytes.TrimSpace(line)
++		if len(line) == 0 {
++			continue
++		}
++		var msg struct {
++			ID     *int64 `json:"id"`
++			Method string `json:"method"`
++		}
++		if json.Unmarshal(line, &msg) != nil || msg.ID == nil {
++			continue // a notification (e.g. notifications/initialized) gets no reply
++		}
++		switch msg.Method {
++		case "initialize":
++			fakeReply(*msg.ID, map[string]any{"protocolVersion": protocolVersion})
++		case "tools/list":
++			fakeReply(*msg.ID, map[string]any{"tools": []map[string]any{{
++				"name":        "read_file",
++				"description": "read a file",
++				"inputSchema": map[string]any{"type": "object"},
++			}}})
++		case "tools/call":
++			fakeReply(*msg.ID, map[string]any{
++				"content": []map[string]any{{"type": "text", "text": "file-contents"}},
++				"isError": false,
++			})
++		default:
++			fakeReply(*msg.ID, map[string]any{})
++		}
++	}
++}
++
++func fakeReply(id int64, result any) {
++	data, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
++	os.Stdout.Write(append(data, '\n'))
++}
++
++func newFakeClient(t *testing.T) *Client {
++	t.Helper()
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	client, err := NewClient(ctx, os.Args[0], []string{"-test.run=TestHelperProcess", "--"}, []string{"GO_MCP_FAKE=1"})
++	if err != nil {
++		t.Fatalf("NewClient: %v", err)
++	}
++	t.Cleanup(client.Close)
++	return client
++}
++
++func TestClient_ListTools_ReturnsTheServerCatalog(t *testing.T) {
++	client := newFakeClient(t)
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++
++	tools, err := client.ListTools(ctx)
++	if err != nil {
++		t.Fatalf("ListTools: %v", err)
++	}
++	if len(tools) != 1 || tools[0].Name != "read_file" {
++		t.Fatalf("got %+v, want one tool named read_file", tools)
++	}
++}
++
++func TestClient_CallTool_ReturnsConcatenatedTextContent(t *testing.T) {
++	client := newFakeClient(t)
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++
++	res, err := client.CallTool(ctx, "read_file", json.RawMessage(`{"path":"/x"}`))
++	if err != nil {
++		t.Fatalf("CallTool: %v", err)
++	}
++	if res.IsError || res.Text != "file-contents" {
++		t.Fatalf("got %+v, want text file-contents and no error", res)
++	}
++}
++
++func TestClient_Call_FailsAfterClose(t *testing.T) {
++	client := newFakeClient(t)
++	client.Close()
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	if _, err := client.ListTools(ctx); err == nil {
++		t.Fatal("ListTools on a closed client: want error, got nil")
++	}
++}
+diff --git a/backend/pkg/mcp/manager.go b/backend/pkg/mcp/manager.go
+new file mode 100644
+index 0000000..a17ef38
+--- /dev/null
++++ b/backend/pkg/mcp/manager.go
+@@ -0,0 +1,184 @@
++package mcp
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"os"
++	"sort"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/sirupsen/logrus"
++)
++
++// ServerConfig is one entry of the mcp.json-shaped configuration. Command marks a
++// stdio server; URL is reserved for the future HTTP/SSE transport and a URL-only
++// entry is skipped by this stdio-first cut.
++type ServerConfig struct {
++	Command  string            `json:"command"`
++	Args     []string          `json:"args"`
++	Env      map[string]string `json:"env"`
++	URL      string            `json:"url"`
++	Disabled bool              `json:"disabled"`
++}
++
++type serversFile struct {
++	MCPServers map[string]ServerConfig `json:"mcpServers"`
++}
++
++// Tool is one callable tool, tagged with the server that advertises it.
++type Tool struct {
++	Server      string
++	Name        string
++	Description string
++	InputSchema json.RawMessage
++}
++
++// Params are the primitives the tools layer passes in; keeping them primitive
++// avoids importing pkg/config here and the dependency cycle that would create.
++type Params struct {
++	Enabled    bool
++	Inline     string // inline JSON, same shape as the config file
++	ConfigPath string
++	Timeout    time.Duration
++}
++
++// Manager owns the live stdio clients and the aggregated tool catalog. One is
++// built per backend process and shared across flows.
++type Manager struct {
++	clients map[string]*Client
++	tools   []Tool
++	timeout time.Duration
++}
++
++var (
++	globalOnce sync.Once
++	global     *Manager
++)
++
++// Global returns the process-wide manager, building it once from the first
++// caller's params. It never returns nil; a disabled or empty configuration
++// yields a manager that advertises no tools.
++func Global(ctx context.Context, p Params) *Manager {
++	globalOnce.Do(func() { global = newManager(ctx, p) })
++	return global
++}
++
++func newManager(ctx context.Context, p Params) *Manager {
++	m := &Manager{clients: map[string]*Client{}, timeout: p.Timeout}
++	if m.timeout <= 0 {
++		m.timeout = 60 * time.Second
++	}
++	if !p.Enabled {
++		return m
++	}
++
++	servers, err := loadServers(p.Inline, p.ConfigPath)
++	if err != nil {
++		logrus.WithContext(ctx).WithError(err).Warn("mcp: reading server configuration; MCP disabled")
++		return m
++	}
++
++	for _, name := range sortedKeys(servers) {
++		sc := servers[name]
++		if sc.Disabled {
++			continue
++		}
++		if sc.Command == "" { // URL-only entry: no stdio transport yet
++			if sc.URL != "" {
++				logrus.WithContext(ctx).Warnf("mcp: server %q uses url transport, not supported in this build; skipped", name)
++			}
++			continue
++		}
++		if err := m.connect(ctx, name, sc); err != nil {
++			logrus.WithContext(ctx).WithError(err).Warnf("mcp: server %q failed to connect; skipped", name)
++		}
++	}
++	return m
++}
++
++func (m *Manager) connect(ctx context.Context, name string, sc ServerConfig) error {
++	initCtx, cancel := context.WithTimeout(ctx, m.timeout)
++	defer cancel()
++
++	client, err := NewClient(initCtx, sc.Command, sc.Args, flattenEnv(sc.Env))
++	if err != nil {
++		return err
++	}
++
++	descriptors, err := client.ListTools(initCtx)
++	if err != nil {
++		client.Close()
++		return fmt.Errorf("tools/list: %w", err)
++	}
++
++	m.clients[name] = client
++	for _, d := range descriptors {
++		m.tools = append(m.tools, Tool{
++			Server:      name,
++			Name:        d.Name,
++			Description: d.Description,
++			InputSchema: d.InputSchema,
++		})
++	}
++	logrus.WithContext(ctx).Infof("mcp: server %q connected, %d tools", name, len(descriptors))
++	return nil
++}
++
++// Tools returns the aggregated catalog across connected servers.
++func (m *Manager) Tools() []Tool { return m.tools }
++
++// CallTool invokes a tool on the named server under the manager's per-call timeout.
++func (m *Manager) CallTool(ctx context.Context, server, tool string, args json.RawMessage) (CallResult, error) {
++	client, ok := m.clients[server]
++	if !ok {
++		return CallResult{}, fmt.Errorf("mcp server %q is not connected", server)
++	}
++	callCtx, cancel := context.WithTimeout(ctx, m.timeout)
++	defer cancel()
++	return client.CallTool(callCtx, tool, args)
++}
++
++func loadServers(inline, path string) (map[string]ServerConfig, error) {
++	raw := strings.TrimSpace(inline)
++	if raw == "" && path != "" {
++		data, err := os.ReadFile(path)
++		if err != nil {
++			return nil, fmt.Errorf("read %q: %w", path, err)
++		}
++		raw = strings.TrimSpace(string(data))
++	}
++	if raw == "" {
++		return nil, nil
++	}
++
++	// Accept both the Claude shape ({"mcpServers":{...}}) and a bare name->config map.
++	var wrapped serversFile
++	if err := json.Unmarshal([]byte(raw), &wrapped); err == nil && len(wrapped.MCPServers) > 0 {
++		return wrapped.MCPServers, nil
++	}
++	var bare map[string]ServerConfig
++	if err := json.Unmarshal([]byte(raw), &bare); err != nil {
++		return nil, fmt.Errorf("parse configuration: %w", err)
++	}
++	return bare, nil
++}
++
++func flattenEnv(env map[string]string) []string {
++	out := make([]string, 0, len(env))
++	for k, v := range env {
++		out = append(out, k+"="+v)
++	}
++	return out
++}
++
++func sortedKeys(m map[string]ServerConfig) []string {
++	keys := make([]string, 0, len(m))
++	for k := range m {
++		keys = append(keys, k)
++	}
++	sort.Strings(keys)
++	return keys
++}
+diff --git a/backend/pkg/tools/mcp.go b/backend/pkg/tools/mcp.go
+new file mode 100644
+index 0000000..e801e1b
+--- /dev/null
++++ b/backend/pkg/tools/mcp.go
+@@ -0,0 +1,113 @@
++package tools
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++
++	"pentagi/pkg/config"
++	"pentagi/pkg/mcp"
++
++	"github.com/vxcontrol/langchaingo/llms"
++)
++
++// mcpToolNamePrefix namespaces every MCP tool so it cannot collide with a
++// built-in tool name in registry.go.
++const mcpToolNamePrefix = "mcp"
++
++// maxToolNameLen is the function-name ceiling the LLM providers enforce.
++const maxToolNameLen = 64
++
++// mcpTools is the set of MCP-backed tools injected into an agent executor,
++// following the optional-tool shape of the other tools in this package.
++type mcpTools struct {
++	definitions []llms.FunctionDefinition
++	handlers    map[string]ExecutorHandler
++}
++
++func (mt *mcpTools) IsAvailable() bool { return mt != nil && len(mt.definitions) > 0 }
++
++// buildMCPTools connects (once per process) to the configured MCP servers and
++// turns each advertised tool into a FunctionDefinition plus a handler that routes
++// calls back through the shared manager. With MCP disabled it returns an empty,
++// unavailable set and the executor is unchanged.
++func buildMCPTools(ctx context.Context, cfg *config.Config) *mcpTools {
++	mt := &mcpTools{handlers: map[string]ExecutorHandler{}}
++	if !cfg.MCPEnabled {
++		return mt
++	}
++
++	mgr := mcp.Global(ctx, mcp.Params{
++		Enabled:    cfg.MCPEnabled,
++		Inline:     cfg.MCPServers,
++		ConfigPath: cfg.MCPServersConfigPath,
++		Timeout:    cfg.MCPCallTimeoutDuration(),
++	})
++
++	for _, tool := range mgr.Tools() {
++		name := mcpToolName(tool.Server, tool.Name)
++
++		var params any
++		if len(tool.InputSchema) > 0 {
++			_ = json.Unmarshal(tool.InputSchema, &params)
++		}
++		if params == nil {
++			params = map[string]any{"type": "object", "properties": map[string]any{}}
++		}
++
++		description := tool.Description
++		if description == "" {
++			description = fmt.Sprintf("MCP tool %q from server %q", tool.Name, tool.Server)
++		}
++
++		mt.definitions = append(mt.definitions, llms.FunctionDefinition{
++			Name:        name,
++			Description: description,
++			Parameters:  params,
++		})
++
++		server, remote := tool.Server, tool.Name
++		mt.handlers[name] = func(ctx context.Context, _ string, args json.RawMessage) (string, error) {
++			res, err := mgr.CallTool(ctx, server, remote, args)
++			if err != nil {
++				return fmt.Sprintf("MCP tool %s failed: %v. You may retry or use another tool.", name, err), nil
++			}
++			if res.IsError {
++				return fmt.Sprintf("MCP tool %s reported an error: %s", name, res.Text), nil
++			}
++			return res.Text, nil
++		}
++	}
++	return mt
++}
++
++// inject appends the MCP definitions and handlers onto an executor being built.
++func (mt *mcpTools) inject(ce *customExecutor) {
++	ce.definitions = append(ce.definitions, mt.definitions...)
++	for name, handler := range mt.handlers {
++		ce.handlers[name] = handler
++	}
++}
++
++func mcpToolName(server, remote string) string {
++	name := mcpToolNamePrefix + "__" + sanitizeToolName(server) + "__" + sanitizeToolName(remote)
++	if len(name) > maxToolNameLen {
++		name = name[:maxToolNameLen]
++	}
++	return name
++}
++
++func sanitizeToolName(s string) string {
++	out := make([]rune, 0, len(s))
++	for _, r := range s {
++		switch {
++		case r == '_' || r == '-':
++			out = append(out, r)
++		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
++			out = append(out, r)
++		default:
++			out = append(out, '_')
++		}
++	}
++	return string(out)
++}
+diff --git a/backend/pkg/tools/mcp_test.go b/backend/pkg/tools/mcp_test.go
+new file mode 100644
+index 0000000..d25d0ef
+--- /dev/null
++++ b/backend/pkg/tools/mcp_test.go
+@@ -0,0 +1,38 @@
++package tools
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestMcpToolName_NamespacesAndSanitizes(t *testing.T) {
++	cases := []struct {
++		server, remote, want string
++	}{
++		{"filesystem", "read_file", "mcp__filesystem__read_file"},
++		{"my server", "do:thing", "mcp__my_server__do_thing"},
++		{"a/b", "c.d-e", "mcp__a_b__c_d-e"},
++	}
++	for _, c := range cases {
++		if got := mcpToolName(c.server, c.remote); got != c.want {
++			t.Errorf("mcpToolName(%q,%q) = %q, want %q", c.server, c.remote, got, c.want)
++		}
++	}
++}
++
++func TestMcpToolName_CapsAtTheProviderLimit(t *testing.T) {
++	got := mcpToolName(strings.Repeat("s", 40), strings.Repeat("r", 40))
++	if len(got) != maxToolNameLen {
++		t.Errorf("len = %d, want %d", len(got), maxToolNameLen)
++	}
++}
++
++func TestMcpTools_IsAvailable_FalseWhenEmpty(t *testing.T) {
++	var mt *mcpTools
++	if mt.IsAvailable() {
++		t.Error("nil mcpTools must not be available")
++	}
++	if (&mcpTools{}).IsAvailable() {
++		t.Error("empty mcpTools must not be available")
++	}
++}
+diff --git a/backend/pkg/tools/tools.go b/backend/pkg/tools/tools.go
+index 805946f..2480a95 100644
+--- a/backend/pkg/tools/tools.go
++++ b/backend/pkg/tools/tools.go
+@@ -1297,6 +1297,10 @@ func (fte *flowToolsExecutor) GetCoderExecutor(cfg CoderExecutorConfig) (Context
+ 		ce.handlers[GraphitiSearchToolName] = graphitiSearch.Handle
+ 	}
+ 
++	if mcpt := buildMCPTools(context.Background(), fte.cfg); mcpt.IsAvailable() {
++		mcpt.inject(ce)
++	}
++
+ 	return ce, nil
+ }
+ 
+@@ -1431,6 +1435,10 @@ func (fte *flowToolsExecutor) GetPentesterExecutor(cfg PentesterExecutorConfig)
+ 		ce.handlers[WebSearchToolName] = webSearch.Handle
+ 	}
+ 
++	if mcpt := buildMCPTools(context.Background(), fte.cfg); mcpt.IsAvailable() {
++		mcpt.inject(ce)
++	}
++
+ 	return ce, nil
+ }
+ 
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 5a8e34a..1464e12 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -135,6 +135,10 @@ services:
+       - MAX_GENERAL_AGENT_TOOL_CALLS=${MAX_GENERAL_AGENT_TOOL_CALLS:-}
+       - MAX_LIMITED_AGENT_TOOL_CALLS=${MAX_LIMITED_AGENT_TOOL_CALLS:-}
+       - AGENT_PLANNING_STEP_ENABLED=${AGENT_PLANNING_STEP_ENABLED:-}
++      - MCP_ENABLED=${MCP_ENABLED:-}
++      - MCP_SERVERS=${MCP_SERVERS:-}
++      - MCP_SERVERS_CONFIG_PATH=${MCP_SERVERS_CONFIG_PATH:-}
++      - MCP_CALL_TIMEOUT=${MCP_CALL_TIMEOUT:-}
+       - PROXY_URL=${PROXY_URL:-}
+       - EXTERNAL_SSL_CA_PATH=${EXTERNAL_SSL_CA_PATH:-}
+       - EXTERNAL_SSL_INSECURE=${EXTERNAL_SSL_INSECURE:-}

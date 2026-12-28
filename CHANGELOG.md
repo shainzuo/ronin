@@ -20,6 +20,45 @@ moves and patch/client changes so any shipped image is traceable.
   - `.gitignore`: ignore the private RE intake ledger (`docs/rea-intake/`,
     `*.intake.local.md`) and editor `*.bak` backups.
 
+## [0.3.0] - 2026-12-28
+### Added
+- core/patches/0003-mcp-client.patch — MCP (Model Context Protocol) client:
+  the `pentester` and `coder` agents can call tools exposed by external MCP
+  servers as if they were built-in tools. **Why:** bring Ronin toward parity
+  with agent frameworks that already consume MCP servers, reusing the large
+  and growing ecosystem of MCP tools without hand-writing each integration.
+  Clean-room reimplementation in original Go, written against the open MCP
+  wire protocol (stdio transport); no third-party client source vendored.
+  - New `backend/pkg/mcp/`: a synchronous JSON-RPC-2.0-over-stdio client
+    (initialize / tools/list / tools/call, per-call timeout, process kill on
+    timeout) and a process-wide manager that reads an mcp.json-shaped config,
+    connects to each stdio server once, and aggregates their tools. A server
+    that fails to connect is skipped with a warning; the flow runs on the rest.
+  - `backend/pkg/tools/mcp.go`: bridges discovered MCP tools into the agent
+    executor — one `llms.FunctionDefinition` + handler per tool, namespaced
+    `mcp__<server>__<tool>` (sanitized, capped at 64 chars) so it can never
+    collide with a built-in; results flow through the normal tool-call log,
+    Langfuse observation and anonymizer path. Injected only into the
+    pentester and coder executors.
+  - Config: `MCP_ENABLED` (default false), `MCP_SERVERS` (inline JSON) and
+    `MCP_SERVERS_CONFIG_PATH` (file of the same shape), `MCP_CALL_TIMEOUT`
+    (default 60s), mirrored in `.env.example`, `docker-compose.yml` and
+    `config_test.go`. **Additive and off by default:** with no servers set the
+    tool set and every flow are byte-for-byte unchanged.
+  - Trust boundary (documented in `.env.example` and the config comment): a
+    stdio MCP server runs as a subprocess on the backend host, OUTSIDE the
+    Docker pentest sandbox, so it is operator-configured only.
+  - Verified: patch applies over the pin; compiles in the pinned Go toolchain;
+    `pkg/mcp` + `pkg/tools` + `pkg/config` tests green (hermetic stdio
+    round-trip included); built and deployed as `ronin:internal` (upstream
+    bfe9bf15, migration 20260722) on 2026-12-28, container healthy with MCP
+    off (regression-safe). NOT yet exercised end to end through a live flow:
+    the backend image ships no stdio runtime (node/npx/python), so running an
+    npx/pip-based MCP server from inside the container needs a runtime baked
+    into the overlay first. The HTTP/SSE transport (connects to a URL, no local
+    runtime) is the planned follow-up and is the more container-friendly path.
+  - No DB migration.
+
 ## [0.2.0] - 2026-12-27
 ### Added
 - core/patches/0002-chunked-tool-call-writes.patch — stop large file/code
