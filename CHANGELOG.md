@@ -3,6 +3,32 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.11.0] - 2026-12-29
+### Added
+- Web-hacking MCP server presets: a one-click catalogue on the Settings → MCP
+  Servers page (the page from core/patches/0004) that prefills the existing
+  add-server form for known web-testing MCP servers — Playwright MCP (browser
+  automation), Burp Suite MCP, OWASP ZAP MCP, and Caido MCP
+  (core/patches/0011-mcp-presets.patch). **Why:** wiring a web tool in over MCP
+  meant knowing the right transport, endpoint shape, and the two Ronin-specific
+  gotchas by heart (see docs/mcp-web-tooling.md); the presets put that knowledge
+  one click from the operator. Frontend-only, additive.
+  - A static TS catalogue (`MCP_PRESETS`) plus a small picker shown only in the
+    "Add MCP server" dialog (hidden when editing). Selecting a preset prefills
+    transport (always `http` — Ronin speaks Streamable HTTP only), URL
+    (`http://host.docker.internal:<port>/mcp`), a suggested name, and an empty
+    headers row, so the operator only fills the endpoint/token and saves. It
+    does **not** bypass the form's validation and does **not** auto-save.
+  - Each preset carries a one-line description and a gotcha note aligned with
+    docs/mcp-web-tooling.md: reaching a host tool over `host.docker.internal`
+    needs `MCP_ALLOW_PRIVATE_EGRESS=true`; Burp and ZAP speak the legacy
+    HTTP+SSE transport and need a host-side SSE→Streamable-HTTP bridge in front.
+  - No backend, GraphQL, schema, or DB change — goose stays at the pin
+    (20260722). Brand stays Ronin. Verified: built `ronin:internal` (upstream
+    bfe9bf15, migration 20260722, frontend overlay compiled) and deployed on
+    2026-12-29; the served bundle (`settings-mcp-*.js`) carries the preset
+    catalogue and the container is healthy.
+
 ## [0.10.0] - 2026-12-28
 ### Added
 - Live cost/token status bar: a persistent bottom bar across the authenticated

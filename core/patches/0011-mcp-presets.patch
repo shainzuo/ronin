@@ -1,0 +1,112 @@
+diff --git a/frontend/src/pages/settings/settings-mcp.tsx b/frontend/src/pages/settings/settings-mcp.tsx
+index a7f0f88..84bd3a0 100644
+--- a/frontend/src/pages/settings/settings-mcp.tsx
++++ b/frontend/src/pages/settings/settings-mcp.tsx
+@@ -1,5 +1,5 @@
+ import { useMutation, useQuery } from '@apollo/client/react';
+-import { Pencil, Plus, Server, Trash, X } from 'lucide-react';
++import { Globe, Pencil, Plus, Server, Trash, X } from 'lucide-react';
+ import { useCallback, useMemo, useState } from 'react';
+ import { toast } from 'sonner';
+ 
+@@ -64,6 +64,52 @@ const emptyForm: FormState = {
+     url: '',
+ };
+ 
++interface McpPreset {
++    description: string;
++    form: Partial<FormState>;
++    id: string;
++    label: string;
++    note: string;
++}
++
++// host.docker.internal resolves to a private host address, so the backend refuses the egress
++// unless MCP_ALLOW_PRIVATE_EGRESS=true. Burp and ZAP additionally speak the legacy HTTP+SSE
++// transport, which Ronin does not; a host-side bridge re-exposes them as Streamable HTTP.
++const EGRESS_NOTE = 'Over host.docker.internal → set MCP_ALLOW_PRIVATE_EGRESS=true on the backend.';
++const BRIDGE_NOTE =
++    'Legacy HTTP+SSE server → front it with a host-side SSE→Streamable-HTTP bridge, then set MCP_ALLOW_PRIVATE_EGRESS=true.';
++
++const MCP_PRESETS: McpPreset[] = [
++    {
++        description: 'Headless-browser driver — navigate, click, fill, screenshot. Run `npx @playwright/mcp@latest --port 8931` on the host.',
++        form: { headers: [], name: 'playwright', transport: 'http', url: 'http://host.docker.internal:8931/mcp' },
++        id: 'playwright',
++        label: 'Playwright MCP (browser automation)',
++        note: EGRESS_NOTE,
++    },
++    {
++        description: 'Burp Suite Professional via its MCP extension — proxy history, Repeater, Intruder, scanner issues.',
++        form: { headers: [], name: 'burp', transport: 'http', url: 'http://host.docker.internal:9876/mcp' },
++        id: 'burp',
++        label: 'Burp Suite MCP',
++        note: BRIDGE_NOTE,
++    },
++    {
++        description: 'OWASP ZAP via its MCP add-on — spider, active scan, alerts.',
++        form: { headers: [], name: 'zap', transport: 'http', url: 'http://host.docker.internal:9877/mcp' },
++        id: 'zap',
++        label: 'OWASP ZAP MCP',
++        note: BRIDGE_NOTE,
++    },
++    {
++        description: 'Caido web proxy via its MCP plugin — HTTP history, replay, findings.',
++        form: { headers: [], name: 'caido', transport: 'http', url: 'http://host.docker.internal:8888/mcp' },
++        id: 'caido',
++        label: 'Caido MCP',
++        note: EGRESS_NOTE,
++    },
++];
++
+ const statusVariant: Record<McpServerStatus, 'green' | 'orange' | 'outline' | 'red'> = {
+     [McpServerStatus.Connected]: 'green',
+     [McpServerStatus.Disabled]: 'outline',
+@@ -102,6 +148,11 @@ export default function SettingsMCP() {
+         setDialogOpen(true);
+     }, []);
+ 
++    const applyPreset = useCallback((preset: McpPreset) => {
++        setEditingName(null);
++        setForm({ ...emptyForm, ...preset.form });
++    }, []);
++
+     const openEdit = useCallback((server: MCPServer) => {
+         setEditingName(server.name);
+         setForm(serverToForm(server));
+@@ -296,6 +347,35 @@ export default function SettingsMCP() {
+                         </DialogDescription>
+                     </DialogHeader>
+ 
++                    {editingName ? null : (
++                        <div className="space-y-2 rounded-md border border-dashed p-3">
++                            <div className="flex items-center gap-2">
++                                <Globe className="text-muted-foreground size-4 shrink-0" />
++                                <Label>Web-hacking presets</Label>
++                            </div>
++                            <p className="text-muted-foreground text-xs">
++                                Prefill the form for a known web-testing MCP server, then fill in the endpoint or token
++                                and save. Ronin speaks the Streamable HTTP transport only.
++                            </p>
++                            <div className="flex flex-col gap-2">
++                                {MCP_PRESETS.map((preset) => (
++                                    <button
++                                        className="hover:bg-accent rounded-md border p-2 text-left transition-colors"
++                                        key={preset.id}
++                                        onClick={() => applyPreset(preset)}
++                                        type="button"
++                                    >
++                                        <span className="block text-sm font-medium">{preset.label}</span>
++                                        <span className="text-muted-foreground block text-xs">{preset.description}</span>
++                                        <span className="text-muted-foreground mt-1 block text-xs italic">
++                                            {preset.note}
++                                        </span>
++                                    </button>
++                                ))}
++                            </div>
++                        </div>
++                    )}
++
+                     <div className="space-y-4">
+                         <div className="space-y-2">
+                             <Label htmlFor="mcp-name">Name</Label>
