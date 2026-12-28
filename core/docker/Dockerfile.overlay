@@ -13,6 +13,14 @@ COPY backend/ .
 RUN go build -trimpath -o /pentagi ./cmd/pentagi
 
 FROM ${BASE_IMAGE}
+# Node.js runtime for stdio MCP servers launched via npx (MCP client feature).
+# The base image is Alpine and runs as the unprivileged "pentagi" user, so the
+# install needs root; restore the original user afterwards. npx writes its cache
+# under HOME, which is not writable here, so point it at the mounted data volume.
+USER root
+RUN apk add --no-cache nodejs npm
+USER pentagi
+ENV NPM_CONFIG_CACHE=/opt/pentagi/data/.npm
 COPY --from=build /pentagi /opt/pentagi/bin/pentagi
 # Build provenance: trace any running container back to an exact repo state.
 ARG UPSTREAM_COMMIT=unknown

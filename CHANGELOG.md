@@ -20,6 +20,29 @@ moves and patch/client changes so any shipped image is traceable.
   - `.gitignore`: ignore the private RE intake ledger (`docs/rea-intake/`,
     `*.intake.local.md`) and editor `*.bak` backups.
 
+## [0.3.1] - 2026-12-28
+### Added
+- Node.js runtime (nodejs + npm) in `core/docker/Dockerfile.overlay`, so the
+  MCP client can launch stdio MCP servers published as npm packages via `npx`
+  (e.g. `@modelcontextprotocol/server-filesystem`). **Why:** 0.3.0 shipped the
+  MCP client code but the base image had no Node, so the most common class of
+  stdio MCP servers could not actually start in a deployed image. Installed as
+  root then dropped back to the unprivileged `pentagi` user; `npx` cache points
+  at the mounted data volume (`NPM_CONFIG_CACHE=/opt/pentagi/data/.npm`).
+- `backend/pkg/mcp/integration_test.go` (added to 0003-mcp-client.patch, gated
+  behind the `mcp_integration` build tag): live end-to-end test that drives the
+  real `@modelcontextprotocol/server-filesystem` through the manager and asserts
+  a `read_file` round-trip. Kept out of the default test tier (needs node/npx
+  and npm-registry egress).
+
+### Deployment note
+- The live deployment compose must declare the MCP passthrough vars
+  (`MCP_ENABLED`, `MCP_SERVERS`, `MCP_SERVERS_CONFIG_PATH`, `MCP_CALL_TIMEOUT`)
+  in the `pentagi` service `environment:` block; `--env-file` only feeds
+  compose substitution, so a var absent from that block never reaches the
+  container. These were added to the upstream reference compose in 0.3.0 but
+  must also exist in the operator's own compose for the feature to turn on.
+
 ## [0.3.0] - 2026-12-28
 ### Added
 - core/patches/0003-mcp-client.patch — MCP (Model Context Protocol) client:

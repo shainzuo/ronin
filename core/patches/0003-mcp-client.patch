@@ -859,3 +859,67 @@ index 5a8e34a..1464e12 100644
        - PROXY_URL=${PROXY_URL:-}
        - EXTERNAL_SSL_CA_PATH=${EXTERNAL_SSL_CA_PATH:-}
        - EXTERNAL_SSL_INSECURE=${EXTERNAL_SSL_INSECURE:-}
+diff --git a/backend/pkg/mcp/integration_test.go b/backend/pkg/mcp/integration_test.go
+new file mode 100644
+index 0000000..e411588
+--- /dev/null
++++ b/backend/pkg/mcp/integration_test.go
+@@ -0,0 +1,58 @@
++//go:build mcp_integration
++
++// Live end-to-end test against the real @modelcontextprotocol/server-filesystem,
++// launched via npx. Needs node/npx and npm-registry egress, so it is gated behind
++// the mcp_integration build tag and never runs in the default tier.
++//
++//	go test -tags mcp_integration -run TestIntegration ./pkg/mcp/
++package mcp
++
++import (
++	"context"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++func TestIntegration_Manager_ConnectsListsAndCallsAServer(t *testing.T) {
++	dir := t.TempDir()
++	const want = "ronin mcp e2e"
++	if err := os.WriteFile(filepath.Join(dir, "probe.txt"), []byte(want), 0o644); err != nil {
++		t.Fatal(err)
++	}
++
++	inline, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{
++		"filesystem": map[string]any{
++			"command": "npx",
++			"args":    []string{"-y", "@modelcontextprotocol/server-filesystem", dir},
++		},
++	}})
++
++	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
++	defer cancel()
++
++	// newManager, not Global: the process-wide singleton must not leak between tests.
++	mgr := newManager(ctx, Params{Enabled: true, Inline: string(inline), Timeout: 90 * time.Second})
++
++	var readFile *Tool
++	for i := range mgr.Tools() {
++		if mgr.Tools()[i].Name == "read_file" || mgr.Tools()[i].Name == "read_text_file" {
++			readFile = &mgr.Tools()[i]
++			break
++		}
++	}
++	if readFile == nil {
++		t.Fatalf("server advertised no read_file tool; got %d tools: %+v", len(mgr.Tools()), mgr.Tools())
++	}
++
++	args, _ := json.Marshal(map[string]string{"path": filepath.Join(dir, "probe.txt")})
++	res, err := mgr.CallTool(ctx, readFile.Server, readFile.Name, args)
++	if err != nil {
++		t.Fatalf("CallTool: %v", err)
++	}
++	if res.IsError || res.Text != want {
++		t.Fatalf("read back %q (isError=%v), want %q", res.Text, res.IsError, want)
++	}
++}
