@@ -1,0 +1,122 @@
+diff --git a/backend/pkg/providers/handlers.go b/backend/pkg/providers/handlers.go
+--- a/backend/pkg/providers/handlers.go	2026-12-29 17:38:59
++++ b/backend/pkg/providers/handlers.go	2026-12-29 17:38:42
+@@ -177,6 +177,7 @@
+ 				"FinalyToolName":            tools.FinalyToolName,
+ 				"PentesterToolName":         tools.PentesterToolName,
+ 				"HackResultToolName":        tools.HackResultToolName,
++				"RecordFindingToolName":     tools.RecordFindingToolName,
+ 				"CoderToolName":             tools.CoderToolName,
+ 				"CodeResultToolName":        tools.CodeResultToolName,
+ 				"MaintenanceToolName":       tools.MaintenanceToolName,
+@@ -611,6 +612,7 @@
+ 			},
+ 			"system": {
+ 				"HackResultToolName":      tools.HackResultToolName,
++				"RecordFindingToolName":   tools.RecordFindingToolName,
+ 				"WebSearchToolName":       tools.WebSearchToolName,
+ 				"SearchGuideToolName":     tools.SearchGuideToolName,
+ 				"StoreGuideToolName":      tools.StoreGuideToolName,
+diff --git a/backend/pkg/templates/prompts/assistant.tmpl b/backend/pkg/templates/prompts/assistant.tmpl
+--- a/backend/pkg/templates/prompts/assistant.tmpl	2026-12-29 17:38:59
++++ b/backend/pkg/templates/prompts/assistant.tmpl	2026-12-29 17:38:39
+@@ -392,6 +392,21 @@
+ </flow_management_constraints>
+ {{end}}
+ 
++## FINDINGS REGISTER
++
++As you work, record what you confirm in the engagement's findings register with the `{{.RecordFindingToolName}}` tool. This is the single organized place the operator sees the engagement's discoveries — do not leave them only in tool output or chat.
++
++Call `{{.RecordFindingToolName}}` whenever you confirm:
++- a **target** (`category: target`) — a host, domain, IP or URL that is in scope
++- an **attack surface** item (`category: attack_surface`) — an exposed port, service, endpoint, technology or subdomain
++- a **vulnerability** (`category: vulnerability`) — a confirmed weakness; set `severity` (info/low/medium/high/critical)
++- a **note** (`category: note`) — anything else worth keeping
++
++Rules:
++- Use the same `target` string for findings that belong together, so the register groups them by target.
++- Record a finding as soon as it is confirmed — do not batch them to the end.
++- Do not record speculation as a vulnerability — only confirmed findings.
++
+ ## COMPLETION REQUIREMENTS
+ 
+ 1. Follow the LANGUAGE POLICY above on every turn. Your final chat completion text and every `message` field are engagement-log entries written in `{{.Lang}}`; every delegation `question`, search query, vector-store query, and runtime command stays on the technical channel in English
+diff --git a/backend/pkg/templates/prompts/pentester.tmpl b/backend/pkg/templates/prompts/pentester.tmpl
+--- a/backend/pkg/templates/prompts/pentester.tmpl	2026-12-29 17:39:00
++++ b/backend/pkg/templates/prompts/pentester.tmpl	2026-12-29 17:38:39
+@@ -437,6 +437,22 @@
+ - Mentor may review progress periodically and help prevent loops and incorrect approaches
+ </mentor_availability>
+ 
++## FINDINGS REGISTER
++
++As you work, record what you confirm in the engagement's findings register with the `{{.RecordFindingToolName}}` tool. This is the single organized place the operator sees your discoveries — do not leave them only in tool output.
++
++Call `{{.RecordFindingToolName}}` whenever you confirm:
++- a **target** (`category: target`) — a host, domain, IP or URL that is in scope
++- an **attack surface** item (`category: attack_surface`) — an exposed port, service, endpoint, technology or subdomain
++- a **vulnerability** (`category: vulnerability`) — a confirmed weakness; set `severity` (info/low/medium/high/critical)
++- a **note** (`category: note`) — anything else worth keeping (WAF, credential format, useful observation)
++
++Rules:
++- Use the same `target` string for findings that belong together (e.g. the host or URL), so the register groups them by target.
++- Record a finding as soon as it is confirmed — do not batch them to the end.
++- `title` is a short one-liner; `description` says what was found and why it matters; `evidence` holds the proof (request/response snippet, command output).
++- Do not record speculation as a vulnerability — only confirmed findings.
++
+ ## COMPLETION REQUIREMENTS
+ 
+ 1. Attempt independent solution before team delegation
+diff --git a/backend/pkg/templates/prompts/primary_agent.tmpl b/backend/pkg/templates/prompts/primary_agent.tmpl
+--- a/backend/pkg/templates/prompts/primary_agent.tmpl	2026-12-29 17:38:59
++++ b/backend/pkg/templates/prompts/primary_agent.tmpl	2026-12-29 17:38:39
+@@ -264,6 +264,21 @@
+ - Mentor may review progress periodically and help prevent loops and incorrect approaches
+ </mentor_availability>
+ 
++## FINDINGS REGISTER
++
++As you work, record what you confirm in the engagement's findings register with the `{{.RecordFindingToolName}}` tool. This is the single organized place the operator sees the engagement's discoveries — do not leave them only in tool output or chat.
++
++Call `{{.RecordFindingToolName}}` whenever you confirm:
++- a **target** (`category: target`) — a host, domain, IP or URL that is in scope
++- an **attack surface** item (`category: attack_surface`) — an exposed port, service, endpoint, technology or subdomain
++- a **vulnerability** (`category: vulnerability`) — a confirmed weakness; set `severity` (info/low/medium/high/critical)
++- a **note** (`category: note`) — anything else worth keeping
++
++Rules:
++- Use the same `target` string for findings that belong together, so the register groups them by target.
++- Record a finding as soon as it is confirmed — do not batch them to the end.
++- Do not record speculation as a vulnerability — only confirmed findings.
++
+ ## COMPLETION REQUIREMENTS
+ 
+ 1. Follow the LANGUAGE POLICY above on every tool call. Every `message` field is an engagement-log entry written in `{{.Lang}}`; every delegation `question` and the technical excerpts you send with `{{.AdviceToolName}}` stay on the technical channel in English
+diff --git a/backend/pkg/templates/templates.go b/backend/pkg/templates/templates.go
+--- a/backend/pkg/templates/templates.go	2026-12-29 17:38:59
++++ b/backend/pkg/templates/templates.go	2026-12-29 17:38:42
+@@ -72,6 +72,7 @@
+ var PromptVariables = map[PromptType][]string{
+ 	PromptTypePrimaryAgent: {
+ 		"FinalyToolName",
++		"RecordFindingToolName",
+ 		"SearchToolName",
+ 		"PentesterToolName",
+ 		"CoderToolName",
+@@ -91,6 +92,7 @@
+ 		"UserFiles",
+ 	},
+ 	PromptTypeAssistant: {
++		"RecordFindingToolName",
+ 		"SearchToolName",
+ 		"PentesterToolName",
+ 		"CoderToolName",
+@@ -124,6 +126,7 @@
+ 	},
+ 	PromptTypePentester: {
+ 		"HackResultToolName",
++		"RecordFindingToolName",
+ 		"WebSearchToolName",
+ 		"SearchGuideToolName",
+ 		"StoreGuideToolName",

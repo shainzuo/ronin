@@ -3,6 +3,26 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.17.1] - 2026-12-29
+### Fixed
+- Agents are now actually prompted to use `record_finding`, and the Settings →
+  Prompts page reflects it (core/patches/0024-findings-prompt-protocol.patch).
+  **Why:** v0.17.0 gave the pentester/primary/assistant executors the
+  `record_finding` tool and a tool description, but no prompt told the agent to
+  call it — so the Findings tab would have stayed empty in practice.
+  - Added a `## FINDINGS REGISTER` protocol section to the pentester,
+    primary_agent and assistant prompt templates: when to call the tool (target /
+    attack_surface / vulnerability / note), to reuse the same `target` string so
+    findings group by target, to record as soon as confirmed, and not to record
+    speculation as a vulnerability.
+  - The section references the tool via the `{{.RecordFindingToolName}}`
+    placeholder (added to the prompt data maps + allowed-variable lists), so it
+    stays in sync with the tool name. The Settings → Prompts page shows the
+    default templates, so the new section appears there automatically.
+  - No migration, no schema change. Verified: backend builds; template render
+    test confirms all three prompts carry the section + placeholder; built +
+    deployed `ronin:internal`; the live binary contains the section.
+
 ## [0.17.0] - 2026-12-29
 ### Added
 - **Findings register** — a new **Findings** tab in the flow view (right after
