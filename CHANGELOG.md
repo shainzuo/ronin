@@ -3,6 +3,32 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.13.0] - 2026-12-29
+### Added
+- Cost-ceiling warning on the usage status bar: the **Current session** cost now
+  turns **amber at ≥80%** and **red at ≥100%** of the per-flow
+  `AGENT_COST_LIMIT_USD` ceiling (core/patches/0015-amber-cost-cap.patch), with a
+  tooltip line showing `Ceiling: $Y (NN%)`. When no cap is set
+  (`AGENT_COST_LIMIT_USD=0`, the default) the bar is byte-for-byte v0.10.0
+  behavior. **Why:** v0.8.0 added the hard cost ceiling and v0.10.0 added the live
+  cost meter, but the two were disconnected — an operator had no visual warning as
+  a flow approached its budget. This closes the loop: meter → warning → cap.
+  - Backend exposes the ceiling to the UI: a single `agentCostLimitUsd: Float!`
+    field on the GraphQL `Settings` type, resolved from the existing
+    `Config.AgentCostLimitUSD` (no new query — the frontend already reads
+    `settings`). gqlgen regenerated; swag not needed (the REST swagger does not
+    embed the GraphQL model). No new config, no backend behavior change.
+  - Frontend `usage-status-bar.tsx` reads the limit via the existing
+    `useSystemSettings()` context and colors the session cost by ratio; the Global
+    group stays uncolored (the ceiling is per-flow). Palette matches the guardrail
+    cards (`text-amber-600` / `text-destructive`). e2e settings cassette updated
+    for the new required field.
+  - Generic UI/threshold capability, no RE provenance (not a reverse-engineered
+    port). No DB migration — goose stays at the pin (20260722). Verified:
+    typecheck + lint + prettier clean; built + deployed `ronin:internal` (upstream
+    bfe9bf15), the backend binary embeds the field and the bundle carries the amber
+    logic, container healthy.
+
 ## [0.12.0] - 2026-12-29
 ### Added
 - Portable, cross-OS MCP companion servers for the web-hacking tooling

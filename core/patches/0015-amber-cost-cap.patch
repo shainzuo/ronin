@@ -1,0 +1,272 @@
+diff --git a/backend/pkg/graph/generated.go b/backend/pkg/graph/generated.go
+index d277403..08bf261 100644
+--- a/backend/pkg/graph/generated.go
++++ b/backend/pkg/graph/generated.go
+@@ -582,6 +582,7 @@ type ComplexityRoot struct {
+ 	}
+ 
+ 	Settings struct {
++		AgentCostLimitUsd  func(childComplexity int) int
+ 		AskUser            func(childComplexity int) int
+ 		AssistantUseAgents func(childComplexity int) int
+ 		Debug              func(childComplexity int) int
+@@ -3640,6 +3641,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
+ 
+ 		return e.ComplexityRoot.SearchLog.TaskID(childComplexity), true
+ 
++	case "Settings.agentCostLimitUsd":
++		if e.ComplexityRoot.Settings.AgentCostLimitUsd == nil {
++			break
++		}
++
++		return e.ComplexityRoot.Settings.AgentCostLimitUsd(childComplexity), true
+ 	case "Settings.askUser":
+ 		if e.ComplexityRoot.Settings.AskUser == nil {
+ 			break
+@@ -5747,6 +5754,8 @@ func (ec *executionContext) childFields_Settings(ctx context.Context, field grap
+ 		return ec.fieldContext_Settings_isDevelopMode(ctx, field)
+ 	case "assistantUseAgents":
+ 		return ec.fieldContext_Settings_assistantUseAgents(ctx, field)
++	case "agentCostLimitUsd":
++		return ec.fieldContext_Settings_agentCostLimitUsd(ctx, field)
+ 	}
+ 	return nil, fmt.Errorf("no field named %q was found under type Settings", field.Name)
+ }
+@@ -19283,6 +19292,29 @@ func (ec *executionContext) fieldContext_Settings_assistantUseAgents(_ context.C
+ 	return graphql.NewScalarFieldContext("Settings", field, false, false, errors.New("field of type Boolean does not have child fields"))
+ }
+ 
++func (ec *executionContext) _Settings_agentCostLimitUsd(ctx context.Context, field graphql.CollectedField, obj *model.Settings) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Settings_agentCostLimitUsd(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.AgentCostLimitUsd, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v float64) graphql.Marshaler {
++			return ec.marshalNFloat2float64(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Settings_agentCostLimitUsd(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("Settings", field, false, false, errors.New("field of type Float does not have child fields"))
++}
++
+ func (ec *executionContext) _Subscription_flowCreated(ctx context.Context, field graphql.CollectedField) (ret func(ctx context.Context) graphql.Marshaler) {
+ 	return graphql.ResolveFieldStream(
+ 		ctx,
+@@ -29898,6 +29930,11 @@ func (ec *executionContext) _Settings(ctx context.Context, sel ast.SelectionSet,
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
++		case "agentCostLimitUsd":
++			out.Values[i] = ec._Settings_agentCostLimitUsd(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
+ 		default:
+ 			panic("unknown field " + strconv.Quote(field.Name))
+ 		}
+diff --git a/backend/pkg/graph/model/models_gen.go b/backend/pkg/graph/model/models_gen.go
+index db8f3d9..520e977 100644
+--- a/backend/pkg/graph/model/models_gen.go
++++ b/backend/pkg/graph/model/models_gen.go
+@@ -517,12 +517,13 @@ type SearchLog struct {
+ }
+ 
+ type Settings struct {
+-	Debug              bool   `json:"debug"`
+-	AskUser            bool   `json:"askUser"`
+-	Version            string `json:"version"`
+-	DockerInside       bool   `json:"dockerInside"`
+-	IsDevelopMode      bool   `json:"isDevelopMode"`
+-	AssistantUseAgents bool   `json:"assistantUseAgents"`
++	Debug              bool    `json:"debug"`
++	AskUser            bool    `json:"askUser"`
++	Version            string  `json:"version"`
++	DockerInside       bool    `json:"dockerInside"`
++	IsDevelopMode      bool    `json:"isDevelopMode"`
++	AssistantUseAgents bool    `json:"assistantUseAgents"`
++	AgentCostLimitUsd  float64 `json:"agentCostLimitUsd"`
+ }
+ 
+ type Subscription struct {
+diff --git a/backend/pkg/graph/schema.graphqls b/backend/pkg/graph/schema.graphqls
+index 3f7f599..c4310d3 100644
+--- a/backend/pkg/graph/schema.graphqls
++++ b/backend/pkg/graph/schema.graphqls
+@@ -202,6 +202,7 @@ type Settings {
+   dockerInside: Boolean!
+   isDevelopMode: Boolean!
+   assistantUseAgents: Boolean!
++  agentCostLimitUsd: Float!
+ }
+ 
+ enum UpdateState {
+diff --git a/backend/pkg/graph/schema.resolvers.go b/backend/pkg/graph/schema.resolvers.go
+index 6894602..4b27b19 100644
+--- a/backend/pkg/graph/schema.resolvers.go
++++ b/backend/pkg/graph/schema.resolvers.go
+@@ -2150,6 +2150,7 @@ func (r *queryResolver) Settings(ctx context.Context) (*model.Settings, error) {
+ 		DockerInside:       r.Config.DockerInside,
+ 		IsDevelopMode:      version.IsDevelopMode(),
+ 		AssistantUseAgents: r.Config.AssistantUseAgents,
++		AgentCostLimitUsd:  r.Config.AgentCostLimitUSD,
+ 	}
+ 
+ 	return settings, nil
+diff --git a/frontend/e2e/mocks/cassettes/base.ts b/frontend/e2e/mocks/cassettes/base.ts
+index fd63724..baf1277 100644
+--- a/frontend/e2e/mocks/cassettes/base.ts
++++ b/frontend/e2e/mocks/cassettes/base.ts
+@@ -39,6 +39,7 @@ const versionInfo: ResultOf<typeof VersionInfoDocument> = {
+ 
+ const settings: ResultOf<typeof SettingsDocument> = {
+     settings: entity('Settings', {
++        agentCostLimitUsd: 0,
+         askUser: false,
+         assistantUseAgents: false,
+         debug: false,
+diff --git a/frontend/graphql-schema.graphql b/frontend/graphql-schema.graphql
+index 53f07d6..4fb8953 100644
+--- a/frontend/graphql-schema.graphql
++++ b/frontend/graphql-schema.graphql
+@@ -7,6 +7,7 @@ fragment settingsFragment on Settings {
+     dockerInside
+     isDevelopMode
+     assistantUseAgents
++    agentCostLimitUsd
+ }
+ 
+ fragment versionInfoFragment on VersionInfo {
+diff --git a/frontend/src/components/shared/usage-status-bar.tsx b/frontend/src/components/shared/usage-status-bar.tsx
+index 14e8f79..dcaf27f 100644
+--- a/frontend/src/components/shared/usage-status-bar.tsx
++++ b/frontend/src/components/shared/usage-status-bar.tsx
+@@ -7,12 +7,18 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
+ import { UsageStatsByFlowDocument, type UsageStatsFragmentFragment, UsageStatsTotalDocument } from '@/graphql/types';
+ import { cn } from '@/lib/utils';
+ import { formatCost, formatNumber, formatTokenCount } from '@/lib/utils/format';
++import { useSystemSettings } from '@/providers/system-settings-provider';
+ 
+-// No usage subscription exists on the backend, so the bar polls; the ceiling the
+-// numbers approach is AGENT_COST_LIMIT_USD, enforced server-side per flow.
++// No usage subscription exists on the backend, so the bar polls. The ceiling the
++// session cost is measured against is AGENT_COST_LIMIT_USD — enforced server-side
++// per flow and surfaced to the UI through the settings query.
+ const POLL_INTERVAL_MS = 10_000;
++const WARN_RATIO = 0.8;
+ 
+ export function UsageStatusBar({ className }: { className?: string }) {
++    const { settings } = useSystemSettings();
++    const costLimit = settings?.agentCostLimitUsd ?? 0;
++
+     const flowMatch = useMatch('/flows/:flowId');
+     const rawFlowId = flowMatch?.params.flowId;
+     const flowId = rawFlowId && /^\d+$/.test(rawFlowId) ? rawFlowId : undefined;
+@@ -41,6 +47,7 @@ export function UsageStatusBar({ className }: { className?: string }) {
+                     <>
+                         <UsageGroup
+                             label="Current session"
++                            limit={costLimit}
+                             stats={flowData?.usageStatsByFlow}
+                         />
+                         <Separator
+@@ -58,12 +65,40 @@ export function UsageStatusBar({ className }: { className?: string }) {
+     );
+ }
+ 
+-function UsageGroup({ label, stats }: { label: string; stats?: null | UsageStatsFragmentFragment }) {
++// A positive limit is a per-flow cost ceiling: the cost reads amber past WARN_RATIO
++// of it and destructive once spend reaches it. limit <= 0 means no cap configured.
++function costColorClass(limit: number, ratio: number): string {
++    if (limit <= 0) {
++        return 'text-foreground';
++    }
++
++    if (ratio >= 1) {
++        return 'text-destructive';
++    }
++
++    if (ratio >= WARN_RATIO) {
++        return 'text-amber-600';
++    }
++
++    return 'text-foreground';
++}
++
++function UsageGroup({
++    label,
++    limit = 0,
++    stats,
++}: {
++    label: string;
++    limit?: number;
++    stats?: null | UsageStatsFragmentFragment;
++}) {
+     const tokensIn = stats?.totalUsageIn ?? 0;
+     const tokensOut = stats?.totalUsageOut ?? 0;
+     const total = tokensIn + tokensOut;
+     const cost = (stats?.totalUsageCostIn ?? 0) + (stats?.totalUsageCostOut ?? 0);
+ 
++    const ratio = limit > 0 ? cost / limit : 0;
++
+     return (
+         <div className="flex items-center gap-2">
+             <span className="text-muted-foreground/70 text-[10px] font-medium tracking-wide uppercase">{label}</span>
+@@ -82,7 +117,7 @@ function UsageGroup({ label, stats }: { label: string; stats?: null | UsageStats
+                             <Sigma className="size-3 shrink-0" />
+                             {formatTokenCount(total)}
+                         </span>
+-                        <span className="text-foreground">{formatCost(cost)}</span>
++                        <span className={cn('font-medium', costColorClass(limit, ratio))}>{formatCost(cost)}</span>
+                     </div>
+                 </TooltipTrigger>
+                 <TooltipContent
+@@ -93,6 +128,11 @@ function UsageGroup({ label, stats }: { label: string; stats?: null | UsageStats
+                     <div>Output: {formatNumber(tokensOut)} tokens</div>
+                     <div>Total: {formatNumber(total)} tokens</div>
+                     <div>Cost: {formatCost(cost)}</div>
++                    {limit > 0 ? (
++                        <div>
++                            Ceiling: {formatCost(limit)} ({Math.round(ratio * 100)}%)
++                        </div>
++                    ) : null}
+                 </TooltipContent>
+             </Tooltip>
+         </div>
+diff --git a/frontend/src/graphql/types.ts b/frontend/src/graphql/types.ts
+index 5dde03e..4f4bbaf 100644
+--- a/frontend/src/graphql/types.ts
++++ b/frontend/src/graphql/types.ts
+@@ -345,6 +345,7 @@ export type SettingsFragmentFragment = {
+     dockerInside: boolean;
+     isDevelopMode: boolean;
+     assistantUseAgents: boolean;
++    agentCostLimitUsd: number;
+ };
+ 
+ export type VersionInfoFragmentFragment = {
+@@ -1525,6 +1526,7 @@ export const SettingsFragmentFragmentDoc = {
+                     { kind: 'Field', name: { kind: 'Name', value: 'dockerInside' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'isDevelopMode' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'assistantUseAgents' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'agentCostLimitUsd' } },
+                 ],
+             },
+         },
+@@ -3755,6 +3757,7 @@ export const SettingsDocument = {
+                     { kind: 'Field', name: { kind: 'Name', value: 'dockerInside' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'isDevelopMode' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'assistantUseAgents' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'agentCostLimitUsd' } },
+                 ],
+             },
+         },
