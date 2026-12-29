@@ -3,6 +3,22 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.14.1] - 2026-12-29
+### Fixed
+- The generation status clock no longer shows a multi-day elapsed time. It
+  anchored on the *earliest* log of the assistant's whole history, but an
+  assistant is long-lived — its log stream accumulates every turn (a 3-day-old
+  assistant held logs from 3 days ago), so an active run could read e.g. `86h
+  7m`. The clock now anchors on the start of the **current run**: the most
+  recent `input` log (the user's message for this turn), and the tooltip's
+  per-stage breakdown is scoped to that run's logs only. When no input log
+  exists yet the elapsed time is unknown rather than counted from history.
+  (core/patches/0019-generation-elapsed-run-anchor.patch.) Frontend-only, two
+  files (`generation-status.ts`, `generation-status.test.ts`). Added a
+  regression test for a multi-day-history assistant (Dec 26 → Dec 29) and for
+  scoping stage timings to the current run. Verified: typecheck + lint + prettier
+  clean; 30 tests pass; built + deployed `ronin:internal`; container healthy.
+
 ## [0.14.0] - 2026-12-29
 ### Added
 - Staged generation status pills with an elapsed timer on the Assistant message

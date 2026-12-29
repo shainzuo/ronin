@@ -1,0 +1,177 @@
+diff --git a/frontend/src/features/flows/messages/generation-status.test.ts b/frontend/src/features/flows/messages/generation-status.test.ts
+index 0fb2826..0c15e25 100644
+--- a/frontend/src/features/flows/messages/generation-status.test.ts
++++ b/frontend/src/features/flows/messages/generation-status.test.ts
+@@ -40,7 +40,7 @@ describe('deriveGenerationStatus', () => {
+ 
+     it('maps a thoughts log to the thinking stage', () => {
+         const status = deriveGenerationStatus(
+-            [log(MessageLogType.Thoughts, '2026-01-01T00:00:00Z')],
++            [log(MessageLogType.Input, '2026-01-01T00:00:00Z'), log(MessageLogType.Thoughts, '2026-01-01T00:00:00Z')],
+             true,
+             Date.parse('2026-01-01T00:00:09Z'),
+         );
+@@ -59,16 +59,37 @@ describe('deriveGenerationStatus', () => {
+         expect(status.label).toBe('Working');
+     });
+ 
+-    it('derives elapsed time from the earliest log, not the latest', () => {
++    it('anchors elapsed time to the most recent input log (the current run)', () => {
++        // An assistant is long-lived: its log stream holds every past turn. The
++        // clock must count from THIS run's input, not the assistant's first log.
+         const status = deriveGenerationStatus(
+             [
+-                log(MessageLogType.Thoughts, '2026-01-01T00:00:10Z'),
+-                log(MessageLogType.Terminal, '2026-01-01T00:00:00Z'),
++                log(MessageLogType.Input, '2026-01-01T00:00:00Z'),
++                log(MessageLogType.Thoughts, '2026-01-01T00:00:02Z'),
++                log(MessageLogType.Input, '2026-01-01T00:00:10Z'),
++                log(MessageLogType.Terminal, '2026-01-01T00:00:13Z'),
+             ],
+             true,
+-            Date.parse('2026-01-01T00:00:10Z'),
++            Date.parse('2026-01-01T00:00:19Z'),
+         );
+-        expect(status.elapsedMs).toBe(10000);
++        expect(status.elapsedMs).toBe(9000);
++        expect(status.stage).toBe('working');
++    });
++
++    it('does not count a multi-day gap from an earlier run', () => {
++        const status = deriveGenerationStatus(
++            [
++                log(MessageLogType.Input, '2026-12-26T04:33:02Z'),
++                log(MessageLogType.Answer, '2026-12-26T04:33:04Z'),
++                log(MessageLogType.Input, '2026-12-29T14:39:08Z'),
++                log(MessageLogType.Terminal, '2026-12-29T14:41:33Z'),
++            ],
++            true,
++            Date.parse('2026-12-29T14:42:00Z'),
++        );
++        // 2m 52s since the Dec 29 input, not the ~86h since Dec 26.
++        expect(status.elapsedMs).toBe(172000);
++        expect(formatGenerationElapsed(status.elapsedMs ?? 0)).toBe('2m 52s');
+     });
+ });
+ 
+@@ -103,6 +124,7 @@ describe('stageTimings', () => {
+     it('splits elapsed time across stages', () => {
+         const timings = stageTimings(
+             [
++                log(MessageLogType.Input, '2026-01-01T00:00:00Z'),
+                 log(MessageLogType.Thoughts, '2026-01-01T00:00:00Z'),
+                 log(MessageLogType.Terminal, '2026-01-01T00:00:03Z'),
+                 log(MessageLogType.Done, '2026-01-01T00:00:06Z'),
+@@ -114,4 +136,20 @@ describe('stageTimings', () => {
+         expect(timings[1]?.elapsedMs).toBe(3000);
+         expect(timings[2]?.elapsedMs).toBe(1000);
+     });
++
++    it('ignores stages from earlier runs before the latest input', () => {
++        const timings = stageTimings(
++            [
++                log(MessageLogType.Thoughts, '2026-12-26T00:00:00Z'),
++                log(MessageLogType.Terminal, '2026-12-26T00:01:00Z'),
++                log(MessageLogType.Input, '2026-12-29T00:00:00Z'),
++                log(MessageLogType.Terminal, '2026-12-29T00:00:05Z'),
++            ],
++            Date.parse('2026-12-29T00:00:09Z'),
++        );
++        // Only the Dec 29 run counts: the terminal at :05 → now (:09) = 4s, no
++        // leftover Dec 26 thinking/working stages in the breakdown.
++        expect(timings.map((timing) => timing.stage)).toEqual(['working']);
++        expect(timings[0]?.elapsedMs).toBe(4000);
++    });
+ });
+diff --git a/frontend/src/features/flows/messages/generation-status.ts b/frontend/src/features/flows/messages/generation-status.ts
+index a8cc603..42bde3e 100644
+--- a/frontend/src/features/flows/messages/generation-status.ts
++++ b/frontend/src/features/flows/messages/generation-status.ts
+@@ -49,6 +49,29 @@ const toMs = (iso: string | undefined): null | number => {
+     return Number.isNaN(parsed) ? null : parsed;
+ };
+ 
++/**
++ * Finds the start of the current run: the most recent `input` log timestamp in
++ * the (chronologically ordered) log stream. Returns null when no input log has
++ * been recorded yet (a brand-new assistant that has not received a message).
++ */
++const findCurrentRunStart = (logs: AssistantLogFragmentFragment[]): null | number => {
++    for (let i = logs.length - 1; i >= 0; i -= 1) {
++        const log = logs[i];
++
++        if (!log || log.type !== MessageLogType.Input) {
++            continue;
++        }
++
++        const ms = toMs(log.createdAt);
++
++        if (ms !== null) {
++            return ms;
++        }
++    }
++
++    return null;
++};
++
+ export const formatGenerationElapsed = (elapsedMs: number): string => {
+     const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
+ 
+@@ -85,17 +108,13 @@ export const deriveGenerationStatus = (
+         return { elapsedMs: null, label: '', stage: null };
+     }
+ 
+-    const firstCreatedAt = logs.reduce<null | number>((earliest, log) => {
+-        const ms = toMs(log.createdAt);
+-
+-        if (ms === null) {
+-            return earliest;
+-        }
+-
+-        return earliest === null || ms < earliest ? ms : earliest;
+-    }, null);
+-
+-    const startedAt = firstCreatedAt ?? null;
++    // The elapsed clock measures the CURRENT run, not the assistant's whole
++    // history. An assistant is long-lived: its log stream accumulates every
++    // turn it ever took (an assistant days old holds logs from days ago), so
++    // anchoring on the earliest log would show a bogus multi-day elapsed. Each
++    // run begins with an `input` log (the user's message for that turn), so
++    // anchor on the most recent input at or before the last log.
++    const startedAt = findCurrentRunStart(logs);
+     const elapsedMs = startedAt === null ? null : Math.max(0, now - startedAt);
+ 
+     if (logs.length === 0) {
+@@ -155,6 +174,23 @@ export interface GenerationStageTiming {
+     stage: GenerationStage;
+ }
+ 
++/**
++ * Returns the slice of logs that belong to the current run: everything from
++ * the most recent `input` log onward. Older turns are excluded so elapsed and
++ * per-stage timings describe THIS run, not the assistant's whole history.
++ */
++const currentRunLogs = (logs: AssistantLogFragmentFragment[]): AssistantLogFragmentFragment[] => {
++    for (let i = logs.length - 1; i >= 0; i -= 1) {
++        if (logs[i]?.type === MessageLogType.Input) {
++            // Exclude the input marker itself: it starts the run but is not a
++            // stage of it (input is otherwise classified as a thought type).
++            return logs.slice(i + 1);
++        }
++    }
++
++    return logs;
++};
++
+ /**
+  * Splits the log stream into the per-stage durations for the tooltip, so an
+  * operator can see where the time went (thinking vs. working vs. writing).
+@@ -180,7 +216,7 @@ export const stageTimings = (logs: AssistantLogFragmentFragment[], now: number):
+         currentLabel = '';
+     };
+ 
+-    for (const log of logs) {
++    for (const log of currentRunLogs(logs)) {
+         const ms = toMs(log.createdAt);
+ 
+         if (ms === null) {
