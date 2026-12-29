@@ -1,0 +1,202 @@
+diff --git a/frontend/src/components/shared/markdown-editor/markdown-editor-field.tsx b/frontend/src/components/shared/markdown-editor/markdown-editor-field.tsx
+index d73af34..4faef0a 100644
+--- a/frontend/src/components/shared/markdown-editor/markdown-editor-field.tsx
++++ b/frontend/src/components/shared/markdown-editor/markdown-editor-field.tsx
+@@ -80,7 +80,7 @@ export function MarkdownEditorField({
+         [mode, onChange, disabled],
+     );
+ 
+-    const boxClassName = cn('h-[calc(100dvh-5rem)] xl:h-auto xl:min-h-0 xl:flex-1', className);
++    const boxClassName = cn('h-[calc(var(--app-shell-h,100svh)-5rem)] xl:h-auto xl:min-h-0 xl:flex-1', className);
+ 
+     if (mode === 'raw') {
+         return (
+diff --git a/frontend/src/features/knowledges/knowledge-form.tsx b/frontend/src/features/knowledges/knowledge-form.tsx
+index cc6d4d2..bf1dcac 100644
+--- a/frontend/src/features/knowledges/knowledge-form.tsx
++++ b/frontend/src/features/knowledges/knowledge-form.tsx
+@@ -371,7 +371,11 @@ export function KnowledgeForm({ initialValues, isNew, knowledge, onSubmit }: Kno
+                     // inside the body can fill the remaining space below the
+                     // sticky header. Mobile: allow the page to grow with its
+                     // content (single column, vertical scroll).
+-                    className={isDesktop ? 'flex h-[100dvh] min-h-0 w-full flex-col' : 'flex min-h-[100dvh] flex-col'}
++                    className={
++                        isDesktop
++                            ? 'flex h-[var(--app-shell-h,100svh)] min-h-0 w-full flex-col'
++                            : 'flex min-h-[var(--app-shell-h,100svh)] flex-col'
++                    }
+                     noValidate
+                     onSubmit={handleSubmit(onSubmitWithGuard)}
+                 >
+diff --git a/frontend/src/features/knowledges/knowledge-layout.tsx b/frontend/src/features/knowledges/knowledge-layout.tsx
+index 1902c41..bb4f09e 100644
+--- a/frontend/src/features/knowledges/knowledge-layout.tsx
++++ b/frontend/src/features/knowledges/knowledge-layout.tsx
+@@ -22,7 +22,7 @@ interface KnowledgeLayoutProps {
+  */
+ export function KnowledgeLayout({ children, className, isNew, knowledge, saveButton }: KnowledgeLayoutProps) {
+     return (
+-        <div className={cn('flex min-h-[100dvh] flex-col', className)}>
++        <div className={cn('flex min-h-[var(--app-shell-h,100svh)] flex-col', className)}>
+             <KnowledgeHeader
+                 isNew={isNew}
+                 knowledge={knowledge}
+diff --git a/frontend/src/pages/flows/flow.tsx b/frontend/src/pages/flows/flow.tsx
+index 39ffec6..61c70bb 100644
+--- a/frontend/src/pages/flows/flow.tsx
++++ b/frontend/src/pages/flows/flow.tsx
+@@ -223,7 +223,7 @@ function Flow() {
+     }
+ 
+     const tabsCard = (
+-        <div className="flex h-[calc(100dvh-3rem)] max-w-full flex-col rounded-none border-0">
++        <div className="flex h-[calc(var(--app-shell-h,100svh)-3rem)] max-w-full flex-col rounded-none border-0">
+             <div className="flex-1 overflow-auto py-4 pr-0 pl-4">
+                 <FlowTabs
+                     activeTab={activeTabsTab}
+@@ -418,7 +418,7 @@ function Flow() {
+                     sheetTitle="Flows"
+                 />
+             )}
+-            <div className="relative flex h-[calc(100dvh-3rem)] w-full max-w-full flex-1">
++            <div className="relative flex h-[calc(var(--app-shell-h,100svh)-3rem)] w-full max-w-full flex-1">
+                 {isFlowLoading && (
+                     <div className="bg-background/50 absolute inset-0 z-50 flex items-center justify-center">
+                         <Spinner
+@@ -436,7 +436,7 @@ function Flow() {
+                             defaultSize="50%"
+                             minSize={390}
+                         >
+-                            <div className="flex h-[calc(100dvh-3rem)] max-w-full flex-col rounded-none border-0">
++                            <div className="flex h-[calc(var(--app-shell-h,100svh)-3rem)] max-w-full flex-col rounded-none border-0">
+                                 <div className="flex-1 overflow-auto py-4 pr-0 pl-4">
+                                     <FlowCentralTabs key={flowId} />
+                                 </div>
+diff --git a/frontend/src/pages/flows/new-flow.tsx b/frontend/src/pages/flows/new-flow.tsx
+index 51d111e..7509471 100644
+--- a/frontend/src/pages/flows/new-flow.tsx
++++ b/frontend/src/pages/flows/new-flow.tsx
+@@ -53,7 +53,7 @@ function NewFlow() {
+                     <AppHeaderTitle>New flow</AppHeaderTitle>
+                 </AppHeaderContent>
+             </AppHeader>
+-            <div className="flex min-h-[calc(100dvh-3rem)] items-center justify-center p-4">
++            <div className="flex min-h-[calc(var(--app-shell-h,100svh)-3rem)] items-center justify-center p-4">
+                 <Card className="w-full max-w-2xl">
+                     <CardContent className="flex flex-col gap-4 pt-6">
+                         <div className="flex flex-col gap-2 text-center">
+diff --git a/frontend/src/pages/resources/resources.tsx b/frontend/src/pages/resources/resources.tsx
+index b086840..8f36274 100644
+--- a/frontend/src/pages/resources/resources.tsx
++++ b/frontend/src/pages/resources/resources.tsx
+@@ -416,7 +416,7 @@ function Resources() {
+         <>
+             {pageHeader}
+             <div
+-                className="relative flex h-[calc(100dvh-3rem)] flex-col gap-4 p-4"
++                className="relative flex h-[calc(var(--app-shell-h,100svh)-3rem)] flex-col gap-4 p-4"
+                 {...dragHandlers}
+             >
+                 <input
+diff --git a/frontend/src/pages/settings/settings-prompt.tsx b/frontend/src/pages/settings/settings-prompt.tsx
+index a50a9b9..be5cdfd 100644
+--- a/frontend/src/pages/settings/settings-prompt.tsx
++++ b/frontend/src/pages/settings/settings-prompt.tsx
+@@ -904,7 +904,13 @@ function SettingsPromptEditor({ promptId }: { promptId?: string }) {
+     );
+ 
+     return (
+-        <div className={isDesktop ? 'flex h-[100dvh] min-h-0 flex-col' : 'flex min-h-[100dvh] flex-col'}>
++        <div
++            className={
++                isDesktop
++                    ? 'flex h-[var(--app-shell-h,100svh)] min-h-0 flex-col'
++                    : 'flex min-h-[var(--app-shell-h,100svh)] flex-col'
++            }
++        >
+             {pageHeader}
+             <Tabs
+                 className="flex min-h-0 flex-1 flex-col"
+diff --git a/frontend/src/pages/settings/settings-provider.tsx b/frontend/src/pages/settings/settings-provider.tsx
+index 99b564c..3e4f7a3 100644
+--- a/frontend/src/pages/settings/settings-provider.tsx
++++ b/frontend/src/pages/settings/settings-provider.tsx
+@@ -2238,7 +2238,13 @@ function SettingsProvider() {
+     );
+ 
+     return (
+-        <div className={isDesktop ? 'flex h-[100dvh] min-h-0 flex-col' : 'flex min-h-[100dvh] flex-col'}>
++        <div
++            className={
++                isDesktop
++                    ? 'flex h-[var(--app-shell-h,100svh)] min-h-0 flex-col'
++                    : 'flex min-h-[var(--app-shell-h,100svh)] flex-col'
++            }
++        >
+             <AppHeader>
+                 <AppHeaderContent>
+                     <AppHeaderTitle icon={<Plug className="size-4 shrink-0" />}>
+diff --git a/frontend/src/pages/templates/template.tsx b/frontend/src/pages/templates/template.tsx
+index feed6dd..635c866 100644
+--- a/frontend/src/pages/templates/template.tsx
++++ b/frontend/src/pages/templates/template.tsx
+@@ -770,7 +770,13 @@ function TemplateForm({ templateId }: { templateId?: string }) {
+ 
+     if (!isNew && isLoadingTemplate && !template) {
+         return (
+-            <div className={isDesktop ? 'flex h-[100dvh] min-h-0 flex-col' : 'flex min-h-[100dvh] flex-col'}>
++            <div
++                className={
++                    isDesktop
++                        ? 'flex h-[var(--app-shell-h,100svh)] min-h-0 flex-col'
++                        : 'flex min-h-[var(--app-shell-h,100svh)] flex-col'
++                }
++            >
+                 {pageHeader}
+                 <div className="flex flex-1 items-center justify-center">
+                     <Spinner variant="circle" />
+@@ -781,7 +787,13 @@ function TemplateForm({ templateId }: { templateId?: string }) {
+ 
+     if (templateLoadError) {
+         return (
+-            <div className={isDesktop ? 'flex h-[100dvh] min-h-0 flex-col' : 'flex min-h-[100dvh] flex-col'}>
++            <div
++                className={
++                    isDesktop
++                        ? 'flex h-[var(--app-shell-h,100svh)] min-h-0 flex-col'
++                        : 'flex min-h-[var(--app-shell-h,100svh)] flex-col'
++                }
++            >
+                 {pageHeader}
+                 <div className="flex flex-1 flex-col gap-4 p-4">
+                     <ErrorState
+@@ -796,7 +808,13 @@ function TemplateForm({ templateId }: { templateId?: string }) {
+ 
+     if (!isNew && !isLoadingTemplate && !template) {
+         return (
+-            <div className={isDesktop ? 'flex h-[100dvh] min-h-0 flex-col' : 'flex min-h-[100dvh] flex-col'}>
++            <div
++                className={
++                    isDesktop
++                        ? 'flex h-[var(--app-shell-h,100svh)] min-h-0 flex-col'
++                        : 'flex min-h-[var(--app-shell-h,100svh)] flex-col'
++                }
++            >
+                 {pageHeader}
+                 <div className="flex flex-1 items-center justify-center p-4">
+                     <Card className="w-full max-w-2xl">
+@@ -812,7 +830,13 @@ function TemplateForm({ templateId }: { templateId?: string }) {
+     }
+ 
+     return (
+-        <div className={isDesktop ? 'flex h-[100dvh] min-h-0 flex-col' : 'flex min-h-[100dvh] flex-col'}>
++        <div
++            className={
++                isDesktop
++                    ? 'flex h-[var(--app-shell-h,100svh)] min-h-0 flex-col'
++                    : 'flex min-h-[var(--app-shell-h,100svh)] flex-col'
++            }
++        >
+             {pageHeader}
+             <Form {...form}>
+                 <form

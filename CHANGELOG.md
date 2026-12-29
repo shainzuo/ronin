@@ -3,6 +3,19 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.11.2] - 2026-12-29
+### Fixed
+- Main-area pages sat ~1.75rem under the usage status bar: flow, new-flow,
+  resources, template, knowledge and the two settings detail editors, plus the
+  shared markdown-editor field, sized their full-height containers from the raw
+  viewport (`100dvh`/`calc(100dvh-3rem|5rem)`) — values that predate the usage
+  bar (0010) — so their bottom edge (composers, save bars, two-pane scroll areas)
+  was hidden behind it (core/patches/0013-main-area-shell-height.patch). **Fix:**
+  every in-shell container now measures `--app-shell-h`, the shell-height var that
+  already excludes the status bar, matching the 0012 settings-layout fix. The
+  login screen keeps `h-dvh` on purpose — it renders outside the app shell, with
+  no status bar. Frontend-only, no migration.
+
 ## [0.11.1] - 2026-12-29
 ### Fixed
 - Settings pages could not scroll: on every Settings sub-page, content taller
