@@ -1,0 +1,2927 @@
+diff --git a/backend/migrations/sql/20260723_120000_flow_findings.sql b/backend/migrations/sql/20260723_120000_flow_findings.sql
+new file mode 100644
+--- /dev/null
++++ b/backend/migrations/sql/20260723_120000_flow_findings.sql	2026-12-29 17:10:52
+@@ -0,0 +1,47 @@
++-- +goose Up
++-- +goose StatementBegin
++CREATE TYPE FINDING_CATEGORY AS ENUM ('target', 'attack_surface', 'vulnerability', 'note');
++CREATE TYPE FINDING_SEVERITY AS ENUM ('info', 'low', 'medium', 'high', 'critical');
++CREATE TYPE FINDING_STATUS AS ENUM ('open', 'confirmed', 'false_positive', 'fixed');
++
++CREATE TABLE flow_findings (
++  id          BIGINT           PRIMARY KEY GENERATED ALWAYS AS IDENTITY,
++  flow_id     BIGINT           NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
++  task_id     BIGINT           REFERENCES tasks(id) ON DELETE SET NULL,
++  subtask_id  BIGINT           REFERENCES subtasks(id) ON DELETE SET NULL,
++  category    FINDING_CATEGORY NOT NULL,
++  title       TEXT             NOT NULL,
++  target      TEXT             NOT NULL DEFAULT '',
++  severity    FINDING_SEVERITY,
++  description TEXT             NOT NULL DEFAULT '',
++  evidence    TEXT             NOT NULL DEFAULT '',
++  status      FINDING_STATUS   NOT NULL DEFAULT 'open',
++  created_at  TIMESTAMPTZ      DEFAULT CURRENT_TIMESTAMP,
++  updated_at  TIMESTAMPTZ      DEFAULT CURRENT_TIMESTAMP
++);
++
++CREATE INDEX flow_findings_flow_id_idx ON flow_findings(flow_id);
++CREATE INDEX flow_findings_category_idx ON flow_findings(category);
++CREATE INDEX flow_findings_target_idx ON flow_findings(target);
++
++CREATE TRIGGER flow_findings_updated_at
++  BEFORE UPDATE ON flow_findings
++  FOR EACH ROW EXECUTE FUNCTION update_modified_column();
++
++INSERT INTO privileges (role_id, name) VALUES
++  (1, 'findings.view'),
++  (1, 'findings.subscribe'),
++  (2, 'findings.view'),
++  (2, 'findings.subscribe')
++  ON CONFLICT DO NOTHING;
++-- +goose StatementEnd
++
++-- +goose Down
++-- +goose StatementBegin
++DELETE FROM privileges WHERE name IN ('findings.view', 'findings.subscribe');
++DROP TRIGGER IF EXISTS flow_findings_updated_at ON flow_findings;
++DROP TABLE IF EXISTS flow_findings;
++DROP TYPE IF EXISTS FINDING_STATUS;
++DROP TYPE IF EXISTS FINDING_SEVERITY;
++DROP TYPE IF EXISTS FINDING_CATEGORY;
++-- +goose StatementEnd
+\ No newline at end of file
+diff --git a/backend/pkg/controller/assistant.go b/backend/pkg/controller/assistant.go
+--- a/backend/pkg/controller/assistant.go	2026-12-29 17:23:45
++++ b/backend/pkg/controller/assistant.go	2026-12-29 17:18:20
+@@ -303,6 +303,7 @@
+ 	executor.SetImage(container.Image)
+ 	executor.SetEmbedder(assistantProvider.Embedder())
+ 	executor.SetScreenshotProvider(workers.sw)
++	executor.SetFindingProvider(workers.fw)
+ 	executor.SetAgentLogProvider(workers.alw)
+ 	executor.SetMsgLogProvider(aslw)
+ 	executor.SetSearchLogProvider(workers.slw)
+@@ -463,6 +464,7 @@
+ 	executor.SetImage(container.Image)
+ 	executor.SetEmbedder(assistantProvider.Embedder())
+ 	executor.SetScreenshotProvider(workers.sw)
++	executor.SetFindingProvider(workers.fw)
+ 	executor.SetAgentLogProvider(workers.alw)
+ 	executor.SetMsgLogProvider(aslw)
+ 	executor.SetSearchLogProvider(workers.slw)
+diff --git a/backend/pkg/controller/finding.go b/backend/pkg/controller/finding.go
+new file mode 100644
+--- /dev/null
++++ b/backend/pkg/controller/finding.go	2026-12-29 17:17:47
+@@ -0,0 +1,86 @@
++package controller
++
++import (
++	"context"
++	"fmt"
++	"sync"
++
++	"pentagi/pkg/database"
++	"pentagi/pkg/graph/subscriptions"
++)
++
++type FlowFindingWorker interface {
++	PutFinding(
++		ctx context.Context,
++		category, title, target string,
++		severity *string,
++		description, evidence string,
++		taskID, subtaskID *int64,
++	) (int64, error)
++	GetFinding(ctx context.Context, findingID int64) (database.FlowFinding, error)
++}
++
++type flowFindingWorker struct {
++	db         database.Querier
++	mx         *sync.Mutex
++	flowID     int64
++	containers map[int64]struct{}
++	pub        subscriptions.FlowPublisher
++}
++
++func NewFlowFindingWorker(db database.Querier, flowID int64, pub subscriptions.FlowPublisher) FlowFindingWorker {
++	return &flowFindingWorker{
++		db:         db,
++		mx:         &sync.Mutex{},
++		flowID:     flowID,
++		containers: make(map[int64]struct{}),
++		pub:        pub,
++	}
++}
++
++func (fw *flowFindingWorker) PutFinding(
++	ctx context.Context,
++	category, title, target string,
++	severity *string,
++	description, evidence string,
++	taskID, subtaskID *int64,
++) (int64, error) {
++	fw.mx.Lock()
++	defer fw.mx.Unlock()
++
++	var sev database.NullFindingSeverity
++	if severity != nil && *severity != "" {
++		sev = database.NullFindingSeverity{
++			FindingSeverity: database.FindingSeverity(*severity),
++			Valid:           true,
++		}
++	}
++
++	finding, err := fw.db.CreateFinding(ctx, database.CreateFindingParams{
++		FlowID:      fw.flowID,
++		TaskID:      database.Int64ToNullInt64(taskID),
++		SubtaskID:   database.Int64ToNullInt64(subtaskID),
++		Category:    database.FindingCategory(category),
++		Title:       database.SanitizeUTF8(title),
++		Target:      database.SanitizeUTF8(target),
++		Severity:    sev,
++		Description: database.SanitizeUTF8(description),
++		Evidence:    database.SanitizeUTF8(evidence),
++	})
++	if err != nil {
++		return 0, fmt.Errorf("failed to create finding: %w", err)
++	}
++
++	fw.pub.FindingAdded(ctx, finding)
++
++	return finding.ID, nil
++}
++
++func (fw *flowFindingWorker) GetFinding(ctx context.Context, findingID int64) (database.FlowFinding, error) {
++	finding, err := fw.db.GetFinding(ctx, findingID)
++	if err != nil {
++		return database.FlowFinding{}, fmt.Errorf("failed to get finding: %w", err)
++	}
++
++	return finding, nil
++}
+diff --git a/backend/pkg/controller/findings.go b/backend/pkg/controller/findings.go
+new file mode 100644
+--- /dev/null
++++ b/backend/pkg/controller/findings.go	2026-12-29 17:17:54
+@@ -0,0 +1,68 @@
++package controller
++
++import (
++	"context"
++	"fmt"
++	"sync"
++
++	"pentagi/pkg/database"
++	"pentagi/pkg/graph/subscriptions"
++)
++
++type FindingController interface {
++	NewFlowFinding(ctx context.Context, flowID int64, pub subscriptions.FlowPublisher) (FlowFindingWorker, error)
++	ListFlowsFinding(ctx context.Context) ([]FlowFindingWorker, error)
++	GetFlowFinding(ctx context.Context, flowID int64) (FlowFindingWorker, error)
++}
++
++type findingController struct {
++	db    database.Querier
++	mx    *sync.Mutex
++	flows map[int64]FlowFindingWorker
++}
++
++func NewFindingController(db database.Querier) FindingController {
++	return &findingController{
++		db:    db,
++		mx:    &sync.Mutex{},
++		flows: make(map[int64]FlowFindingWorker),
++	}
++}
++
++func (fc *findingController) NewFlowFinding(
++	ctx context.Context,
++	flowID int64,
++	pub subscriptions.FlowPublisher,
++) (FlowFindingWorker, error) {
++	fc.mx.Lock()
++	defer fc.mx.Unlock()
++
++	flw := NewFlowFindingWorker(fc.db, flowID, pub)
++	fc.flows[flowID] = flw
++
++	return flw, nil
++}
++
++func (fc *findingController) ListFlowsFinding(ctx context.Context) ([]FlowFindingWorker, error) {
++	fc.mx.Lock()
++	defer fc.mx.Unlock()
++
++	flows := make([]FlowFindingWorker, 0, len(fc.flows))
++	for _, flw := range fc.flows {
++		flows = append(flows, flw)
++	}
++
++	return flows, nil
++}
++
++func (fc *findingController) GetFlowFinding(ctx context.Context, flowID int64) (FlowFindingWorker, error) {
++	fc.mx.Lock()
++	defer fc.mx.Unlock()
++
++	flw, ok := fc.flows[flowID]
++	if !ok {
++		return nil, fmt.Errorf("flow not found")
++	}
++
++	return flw, nil
++}
+diff --git a/backend/pkg/controller/flow.go b/backend/pkg/controller/flow.go
+--- a/backend/pkg/controller/flow.go	2026-12-29 17:23:46
++++ b/backend/pkg/controller/flow.go	2026-12-29 17:18:20
+@@ -115,6 +115,7 @@
+ 	vslc VectorStoreLogController
+ 	tclc ToolCallLogController
+ 	sc   ScreenshotController
++	fc   FindingController
+ }
+ 
+ type flowProviderWorkers struct {
+@@ -125,6 +126,7 @@
+ 	vslw FlowVectorStoreLogWorker
+ 	tclw FlowToolCallLogWorker
+ 	sw   FlowScreenshotWorker
++	fw   FlowFindingWorker
+ }
+ 
+ const flowInputTimeout = 1 * time.Second
+@@ -261,6 +263,7 @@
+ 	executor.SetImage(flowProvider.Image())
+ 	executor.SetEmbedder(flowProvider.Embedder())
+ 	executor.SetScreenshotProvider(workers.sw)
++	executor.SetFindingProvider(workers.fw)
+ 	executor.SetAgentLogProvider(workers.alw)
+ 	executor.SetMsgLogProvider(workers.mlw)
+ 	executor.SetSearchLogProvider(workers.slw)
+@@ -441,6 +444,7 @@
+ 	executor.SetImage(flowProvider.Image())
+ 	executor.SetEmbedder(flowProvider.Embedder())
+ 	executor.SetScreenshotProvider(workers.sw)
++	executor.SetFindingProvider(workers.fw)
+ 	executor.SetAgentLogProvider(workers.alw)
+ 	executor.SetMsgLogProvider(workers.mlw)
+ 	executor.SetSearchLogProvider(workers.slw)
+@@ -1832,6 +1836,11 @@
+ 		return nil, fmt.Errorf("failed to create flow screenshot: %w", err)
+ 	}
+ 
++	fw, err := cnts.fc.NewFlowFinding(ctx, flowID, pub)
++	if err != nil {
++		return nil, fmt.Errorf("failed to create flow finding: %w", err)
++	}
++
+ 	return &flowProviderWorkers{
+ 		mlw:  mlw,
+ 		alw:  alw,
+@@ -1840,6 +1849,7 @@
+ 		vslw: vslw,
+ 		tclw: tclw,
+ 		sw:   sw,
++		fw:   fw,
+ 	}, nil
+ }
+ 
+@@ -1882,6 +1892,10 @@
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to get flow screenshot: %w", err)
+ 	}
++	fw, err := cnts.fc.GetFlowFinding(ctx, flowID)
++	if err != nil {
++		return nil, fmt.Errorf("failed to get flow finding: %w", err)
++	}
+ 
+ 	return &flowProviderWorkers{
+ 		mlw:  mlw,
+@@ -1891,5 +1905,6 @@
+ 		vslw: vslw,
+ 		tclw: tclw,
+ 		sw:   sw,
++		fw:   fw,
+ 	}, nil
+ }
+diff --git a/backend/pkg/controller/flows.go b/backend/pkg/controller/flows.go
+--- a/backend/pkg/controller/flows.go	2026-12-29 17:23:45
++++ b/backend/pkg/controller/flows.go	2026-12-29 17:18:01
+@@ -147,6 +147,7 @@
+ 	vslc   VectorStoreLogController
+ 	tclc   ToolCallLogController
+ 	sc     ScreenshotController
++	fc     FindingController
+ 
+ 	build func(ctx context.Context, flow database.Flow, fwc newFlowWorkerCtx, commit func() error) (FlowWorker, error)
+ }
+@@ -174,6 +175,7 @@
+ 		vslc:   NewVectorStoreLogController(db),
+ 		tclc:   NewToolCallLogController(db),
+ 		sc:     NewScreenshotController(db),
++		fc:     NewFindingController(db),
+ 		build:  buildFlowWorker,
+ 	}
+ }
+@@ -472,6 +474,7 @@
+ 			vslc: fc.vslc,
+ 			tclc: fc.tclc,
+ 			sc:   fc.sc,
++			fc:   fc.fc,
+ 		},
+ 	}
+ }
+diff --git a/backend/pkg/database/converter/converter.go b/backend/pkg/database/converter/converter.go
+--- a/backend/pkg/database/converter/converter.go	2026-12-29 17:23:46
++++ b/backend/pkg/database/converter/converter.go	2026-12-29 17:17:12
+@@ -172,6 +172,39 @@
+ 	}
+ }
+ 
++func ConvertFindings(findings []database.FlowFinding) []*model.Finding {
++	gfindings := make([]*model.Finding, 0, len(findings))
++	for _, finding := range findings {
++		gfindings = append(gfindings, ConvertFinding(finding))
++	}
++
++	return gfindings
++}
++
++func ConvertFinding(finding database.FlowFinding) *model.Finding {
++	var severity *model.FindingSeverity
++	if finding.Severity.Valid {
++		s := model.FindingSeverity(finding.Severity.FindingSeverity)
++		severity = &s
++	}
++
++	return &model.Finding{
++		ID:          finding.ID,
++		FlowID:      finding.FlowID,
++		TaskID:      database.NullInt64ToInt64(finding.TaskID),
++		SubtaskID:   database.NullInt64ToInt64(finding.SubtaskID),
++		Category:    model.FindingCategory(finding.Category),
++		Title:       finding.Title,
++		Target:      finding.Target,
++		Severity:    severity,
++		Description: finding.Description,
++		Evidence:    finding.Evidence,
++		Status:      model.FindingStatus(finding.Status),
++		CreatedAt:   finding.CreatedAt.Time,
++		UpdatedAt:   finding.UpdatedAt.Time,
++	}
++}
++
+ func ConvertTerminalLogs(logs []database.Termlog) []*model.TerminalLog {
+ 	glogs := make([]*model.TerminalLog, 0, len(logs))
+ 	for _, log := range logs {
+@@ -436,8 +469,7 @@
+ 
+ func ConvertUserPreferences(pref database.UserPreference) *model.UserPreferences {
+ 	var data struct {
+-		FavoriteFlows  []int64 `json:"favoriteFlows"`
+-		ManualApproval bool    `json:"manualApproval"`
++		FavoriteFlows []int64 `json:"favoriteFlows"`
+ 	}
+ 	if err := json.Unmarshal(pref.Preferences, &data); err != nil {
+ 		return &model.UserPreferences{
+@@ -452,9 +484,8 @@
+ 	}
+ 
+ 	return &model.UserPreferences{
+-		ID:             pref.UserID,
+-		FavoriteFlows:  data.FavoriteFlows,
+-		ManualApproval: data.ManualApproval,
++		ID:            pref.UserID,
++		FavoriteFlows: data.FavoriteFlows,
+ 	}
+ }
+ 
+diff --git a/backend/pkg/database/findings.sql.go b/backend/pkg/database/findings.sql.go
+new file mode 100644
+--- /dev/null
++++ b/backend/pkg/database/findings.sql.go	2026-12-29 17:16:23
+@@ -0,0 +1,146 @@
++// Code generated by sqlc. DO NOT EDIT.
++// versions:
++//   sqlc v1.32.0
++// source: findings.sql
++
++package database
++
++import (
++	"context"
++	"database/sql"
++)
++
++const createFinding = `-- name: CreateFinding :one
++INSERT INTO flow_findings (
++  flow_id,
++  task_id,
++  subtask_id,
++  category,
++  title,
++  target,
++  severity,
++  description,
++  evidence
++)
++VALUES (
++  $1, $2, $3, $4, $5, $6, $7, $8, $9
++)
++RETURNING id, flow_id, task_id, subtask_id, category, title, target, severity, description, evidence, status, created_at, updated_at
++`
++
++type CreateFindingParams struct {
++	FlowID      int64               `json:"flow_id"`
++	TaskID      sql.NullInt64       `json:"task_id"`
++	SubtaskID   sql.NullInt64       `json:"subtask_id"`
++	Category    FindingCategory     `json:"category"`
++	Title       string              `json:"title"`
++	Target      string              `json:"target"`
++	Severity    NullFindingSeverity `json:"severity"`
++	Description string              `json:"description"`
++	Evidence    string              `json:"evidence"`
++}
++
++func (q *Queries) CreateFinding(ctx context.Context, arg CreateFindingParams) (FlowFinding, error) {
++	row := q.db.QueryRowContext(ctx, createFinding,
++		arg.FlowID,
++		arg.TaskID,
++		arg.SubtaskID,
++		arg.Category,
++		arg.Title,
++		arg.Target,
++		arg.Severity,
++		arg.Description,
++		arg.Evidence,
++	)
++	var i FlowFinding
++	err := row.Scan(
++		&i.ID,
++		&i.FlowID,
++		&i.TaskID,
++		&i.SubtaskID,
++		&i.Category,
++		&i.Title,
++		&i.Target,
++		&i.Severity,
++		&i.Description,
++		&i.Evidence,
++		&i.Status,
++		&i.CreatedAt,
++		&i.UpdatedAt,
++	)
++	return i, err
++}
++
++const getFinding = `-- name: GetFinding :one
++SELECT
++  f.id, f.flow_id, f.task_id, f.subtask_id, f.category, f.title, f.target, f.severity, f.description, f.evidence, f.status, f.created_at, f.updated_at
++FROM flow_findings f
++WHERE f.id = $1
++`
++
++func (q *Queries) GetFinding(ctx context.Context, id int64) (FlowFinding, error) {
++	row := q.db.QueryRowContext(ctx, getFinding, id)
++	var i FlowFinding
++	err := row.Scan(
++		&i.ID,
++		&i.FlowID,
++		&i.TaskID,
++		&i.SubtaskID,
++		&i.Category,
++		&i.Title,
++		&i.Target,
++		&i.Severity,
++		&i.Description,
++		&i.Evidence,
++		&i.Status,
++		&i.CreatedAt,
++		&i.UpdatedAt,
++	)
++	return i, err
++}
++
++const getFlowFindings = `-- name: GetFlowFindings :many
++SELECT
++  f.id, f.flow_id, f.task_id, f.subtask_id, f.category, f.title, f.target, f.severity, f.description, f.evidence, f.status, f.created_at, f.updated_at
++FROM flow_findings f
++INNER JOIN flows fl ON f.flow_id = fl.id
++WHERE f.flow_id = $1 AND fl.deleted_at IS NULL
++ORDER BY f.created_at ASC, f.id ASC
++`
++
++func (q *Queries) GetFlowFindings(ctx context.Context, flowID int64) ([]FlowFinding, error) {
++	rows, err := q.db.QueryContext(ctx, getFlowFindings, flowID)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	var items []FlowFinding
++	for rows.Next() {
++		var i FlowFinding
++		if err := rows.Scan(
++			&i.ID,
++			&i.FlowID,
++			&i.TaskID,
++			&i.SubtaskID,
++			&i.Category,
++			&i.Title,
++			&i.Target,
++			&i.Severity,
++			&i.Description,
++			&i.Evidence,
++			&i.Status,
++			&i.CreatedAt,
++			&i.UpdatedAt,
++		); err != nil {
++			return nil, err
++		}
++		items = append(items, i)
++	}
++	if err := rows.Close(); err != nil {
++		return nil, err
++	}
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	return items, nil
++}
+diff --git a/backend/pkg/database/models.go b/backend/pkg/database/models.go
+--- a/backend/pkg/database/models.go	2026-12-29 17:23:45
++++ b/backend/pkg/database/models.go	2026-12-29 17:16:52
+@@ -146,6 +146,139 @@
+ 	return string(ns.ContainerType), nil
+ }
+ 
++type FindingCategory string
++
++const (
++	FindingCategoryTarget        FindingCategory = "target"
++	FindingCategoryAttackSurface FindingCategory = "attack_surface"
++	FindingCategoryVulnerability FindingCategory = "vulnerability"
++	FindingCategoryNote          FindingCategory = "note"
++)
++
++func (e *FindingCategory) Scan(src interface{}) error {
++	switch s := src.(type) {
++	case []byte:
++		*e = FindingCategory(s)
++	case string:
++		*e = FindingCategory(s)
++	default:
++		return fmt.Errorf("unsupported scan type for FindingCategory: %T", src)
++	}
++	return nil
++}
++
++type NullFindingCategory struct {
++	FindingCategory FindingCategory `json:"finding_category"`
++	Valid           bool            `json:"valid"` // Valid is true if FindingCategory is not NULL
++}
++
++// Scan implements the Scanner interface.
++func (ns *NullFindingCategory) Scan(value interface{}) error {
++	if value == nil {
++		ns.FindingCategory, ns.Valid = "", false
++		return nil
++	}
++	ns.Valid = true
++	return ns.FindingCategory.Scan(value)
++}
++
++// Value implements the driver Valuer interface.
++func (ns NullFindingCategory) Value() (driver.Value, error) {
++	if !ns.Valid {
++		return nil, nil
++	}
++	return string(ns.FindingCategory), nil
++}
++
++type FindingSeverity string
++
++const (
++	FindingSeverityInfo     FindingSeverity = "info"
++	FindingSeverityLow      FindingSeverity = "low"
++	FindingSeverityMedium   FindingSeverity = "medium"
++	FindingSeverityHigh     FindingSeverity = "high"
++	FindingSeverityCritical FindingSeverity = "critical"
++)
++
++func (e *FindingSeverity) Scan(src interface{}) error {
++	switch s := src.(type) {
++	case []byte:
++		*e = FindingSeverity(s)
++	case string:
++		*e = FindingSeverity(s)
++	default:
++		return fmt.Errorf("unsupported scan type for FindingSeverity: %T", src)
++	}
++	return nil
++}
++
++type NullFindingSeverity struct {
++	FindingSeverity FindingSeverity `json:"finding_severity"`
++	Valid           bool            `json:"valid"` // Valid is true if FindingSeverity is not NULL
++}
++
++// Scan implements the Scanner interface.
++func (ns *NullFindingSeverity) Scan(value interface{}) error {
++	if value == nil {
++		ns.FindingSeverity, ns.Valid = "", false
++		return nil
++	}
++	ns.Valid = true
++	return ns.FindingSeverity.Scan(value)
++}
++
++// Value implements the driver Valuer interface.
++func (ns NullFindingSeverity) Value() (driver.Value, error) {
++	if !ns.Valid {
++		return nil, nil
++	}
++	return string(ns.FindingSeverity), nil
++}
++
++type FindingStatus string
++
++const (
++	FindingStatusOpen          FindingStatus = "open"
++	FindingStatusConfirmed     FindingStatus = "confirmed"
++	FindingStatusFalsePositive FindingStatus = "false_positive"
++	FindingStatusFixed         FindingStatus = "fixed"
++)
++
++func (e *FindingStatus) Scan(src interface{}) error {
++	switch s := src.(type) {
++	case []byte:
++		*e = FindingStatus(s)
++	case string:
++		*e = FindingStatus(s)
++	default:
++		return fmt.Errorf("unsupported scan type for FindingStatus: %T", src)
++	}
++	return nil
++}
++
++type NullFindingStatus struct {
++	FindingStatus FindingStatus `json:"finding_status"`
++	Valid         bool          `json:"valid"` // Valid is true if FindingStatus is not NULL
++}
++
++// Scan implements the Scanner interface.
++func (ns *NullFindingStatus) Scan(value interface{}) error {
++	if value == nil {
++		ns.FindingStatus, ns.Valid = "", false
++		return nil
++	}
++	ns.Valid = true
++	return ns.FindingStatus.Scan(value)
++}
++
++// Value implements the driver Valuer interface.
++func (ns NullFindingStatus) Value() (driver.Value, error) {
++	if !ns.Valid {
++		return nil, nil
++	}
++	return string(ns.FindingStatus), nil
++}
++
+ type FlowStatus string
+ 
+ const (
+@@ -951,6 +1084,22 @@
+ 	TraceID            sql.NullString  `json:"trace_id"`
+ 	ModelProviderType  ProviderType    `json:"model_provider_type"`
+ 	ToolCallIDTemplate string          `json:"tool_call_id_template"`
++}
++
++type FlowFinding struct {
++	ID          int64               `json:"id"`
++	FlowID      int64               `json:"flow_id"`
++	TaskID      sql.NullInt64       `json:"task_id"`
++	SubtaskID   sql.NullInt64       `json:"subtask_id"`
++	Category    FindingCategory     `json:"category"`
++	Title       string              `json:"title"`
++	Target      string              `json:"target"`
++	Severity    NullFindingSeverity `json:"severity"`
++	Description string              `json:"description"`
++	Evidence    string              `json:"evidence"`
++	Status      FindingStatus       `json:"status"`
++	CreatedAt   sql.NullTime        `json:"created_at"`
++	UpdatedAt   sql.NullTime        `json:"updated_at"`
+ }
+ 
+ type FlowTemplate struct {
+diff --git a/backend/pkg/database/querier.go b/backend/pkg/database/querier.go
+--- a/backend/pkg/database/querier.go	2026-12-29 17:23:46
++++ b/backend/pkg/database/querier.go	2026-12-29 17:19:58
+@@ -27,6 +27,7 @@
+ 	CreateAssistant(ctx context.Context, arg CreateAssistantParams) (Assistant, error)
+ 	CreateAssistantLog(ctx context.Context, arg CreateAssistantLogParams) (Assistantlog, error)
+ 	CreateContainer(ctx context.Context, arg CreateContainerParams) (Container, error)
++	CreateFinding(ctx context.Context, arg CreateFindingParams) (FlowFinding, error)
+ 	CreateFlow(ctx context.Context, arg CreateFlowParams) (Flow, error)
+ 	CreateFlowTemplate(ctx context.Context, arg CreateFlowTemplateParams) (FlowTemplate, error)
+ 	CreateMsgChain(ctx context.Context, arg CreateMsgChainParams) (Msgchain, error)
+@@ -93,6 +94,7 @@
+ 	GetCallToolcall(ctx context.Context, callID string) (Toolcall, error)
+ 	GetContainerTermLogs(ctx context.Context, containerID int64) ([]Termlog, error)
+ 	GetContainers(ctx context.Context) ([]Container, error)
++	GetFinding(ctx context.Context, id int64) (FlowFinding, error)
+ 	GetFlow(ctx context.Context, id int64) (Flow, error)
+ 	GetFlowAgentLog(ctx context.Context, arg GetFlowAgentLogParams) (Agentlog, error)
+ 	GetFlowAgentLogs(ctx context.Context, flowID int64) ([]Agentlog, error)
+@@ -104,6 +106,7 @@
+ 	GetFlowMsgChains(ctx context.Context, flowID int64) ([]Msgchain, error)
+ 	GetFlowMsgLogs(ctx context.Context, flowID int64) ([]Msglog, error)
+ 	GetFlowPrimaryContainer(ctx context.Context, flowID int64) (Container, error)
++	GetFlowFindings(ctx context.Context, flowID int64) ([]FlowFinding, error)
+ 	GetFlowScreenshots(ctx context.Context, flowID int64) ([]Screenshot, error)
+ 	GetFlowSearchLog(ctx context.Context, arg GetFlowSearchLogParams) (Searchlog, error)
+ 	GetFlowSearchLogs(ctx context.Context, flowID int64) ([]Searchlog, error)
+diff --git a/backend/pkg/graph/generated.go b/backend/pkg/graph/generated.go
+--- a/backend/pkg/graph/generated.go	2026-12-29 17:23:46
++++ b/backend/pkg/graph/generated.go	2026-12-29 17:21:31
+@@ -214,6 +214,22 @@
+ 		Xai       func(childComplexity int) int
+ 	}
+ 
++	Finding struct {
++		Category    func(childComplexity int) int
++		CreatedAt   func(childComplexity int) int
++		Description func(childComplexity int) int
++		Evidence    func(childComplexity int) int
++		FlowID      func(childComplexity int) int
++		ID          func(childComplexity int) int
++		Severity    func(childComplexity int) int
++		Status      func(childComplexity int) int
++		SubtaskID   func(childComplexity int) int
++		Target      func(childComplexity int) int
++		TaskID      func(childComplexity int) int
++		Title       func(childComplexity int) int
++		UpdatedAt   func(childComplexity int) int
++	}
++
+ 	Flow struct {
+ 		CreatedAt func(childComplexity int) int
+ 		ID        func(childComplexity int) int
+@@ -520,6 +536,7 @@
+ 		AgentLogs                       func(childComplexity int, flowID int64) int
+ 		AssistantLogs                   func(childComplexity int, flowID int64, assistantID int64) int
+ 		Assistants                      func(childComplexity int, flowID int64) int
++		Findings                        func(childComplexity int, flowID int64) int
+ 		Flow                            func(childComplexity int, flowID int64) int
+ 		FlowFiles                       func(childComplexity int, flowID int64) int
+ 		FlowStatsByFlow                 func(childComplexity int, flowID int64) int
+@@ -613,6 +630,7 @@
+ 		AssistantLogAdded        func(childComplexity int, flowID int64) int
+ 		AssistantLogUpdated      func(childComplexity int, flowID int64) int
+ 		AssistantUpdated         func(childComplexity int, flowID int64) int
++		FindingAdded             func(childComplexity int, flowID int64) int
+ 		FlowCreated              func(childComplexity int) int
+ 		FlowDeleted              func(childComplexity int) int
+ 		FlowFileAdded            func(childComplexity int, flowID int64) int
+@@ -857,6 +875,7 @@
+ 	Tasks(ctx context.Context, flowID int64) ([]*model.Task, error)
+ 	FlowFiles(ctx context.Context, flowID int64) ([]*model.FlowFile, error)
+ 	Screenshots(ctx context.Context, flowID int64) ([]*model.Screenshot, error)
++	Findings(ctx context.Context, flowID int64) ([]*model.Finding, error)
+ 	TerminalLogs(ctx context.Context, flowID int64) ([]*model.TerminalLog, error)
+ 	MessageLogs(ctx context.Context, flowID int64) ([]*model.MessageLog, error)
+ 	AgentLogs(ctx context.Context, flowID int64) ([]*model.AgentLog, error)
+@@ -910,6 +929,7 @@
+ 	FlowFileUpdated(ctx context.Context, flowID int64) (<-chan *model.FlowFile, error)
+ 	FlowFileDeleted(ctx context.Context, flowID int64) (<-chan *model.FlowFile, error)
+ 	ScreenshotAdded(ctx context.Context, flowID int64) (<-chan *model.Screenshot, error)
++	FindingAdded(ctx context.Context, flowID int64) (<-chan *model.Finding, error)
+ 	TerminalLogAdded(ctx context.Context, flowID int64) (<-chan *model.TerminalLog, error)
+ 	MessageLogAdded(ctx context.Context, flowID int64) (<-chan *model.MessageLog, error)
+ 	MessageLogUpdated(ctx context.Context, flowID int64) (<-chan *model.MessageLog, error)
+@@ -1700,6 +1720,85 @@
+ 
+ 		return e.ComplexityRoot.DefaultProvidersConfig.Xai(childComplexity), true
+ 
++	case "Finding.category":
++		if e.ComplexityRoot.Finding.Category == nil {
++			break
++		}
++
++		return e.ComplexityRoot.Finding.Category(childComplexity), true
++	case "Finding.createdAt":
++		if e.ComplexityRoot.Finding.CreatedAt == nil {
++			break
++		}
++
++		return e.ComplexityRoot.Finding.CreatedAt(childComplexity), true
++	case "Finding.description":
++		if e.ComplexityRoot.Finding.Description == nil {
++			break
++		}
++
++		return e.ComplexityRoot.Finding.Description(childComplexity), true
++	case "Finding.evidence":
++		if e.ComplexityRoot.Finding.Evidence == nil {
++			break
++		}
++
++		return e.ComplexityRoot.Finding.Evidence(childComplexity), true
++	case "Finding.flowId":
++		if e.ComplexityRoot.Finding.FlowID == nil {
++			break
++		}
++
++		return e.ComplexityRoot.Finding.FlowID(childComplexity), true
++	case "Finding.id":
++		if e.ComplexityRoot.Finding.ID == nil {
++			break
++		}
++
++		return e.ComplexityRoot.Finding.ID(childComplexity), true
++	case "Finding.severity":
++		if e.ComplexityRoot.Finding.Severity == nil {
++			break
++		}
++
++		return e.ComplexityRoot.Finding.Severity(childComplexity), true
++	case "Finding.status":
++		if e.ComplexityRoot.Finding.Status == nil {
++			break
++		}
++
++		return e.ComplexityRoot.Finding.Status(childComplexity), true
++	case "Finding.subtaskId":
++		if e.ComplexityRoot.Finding.SubtaskID == nil {
++			break
++		}
++
++		return e.ComplexityRoot.Finding.SubtaskID(childComplexity), true
++	case "Finding.target":
++		if e.ComplexityRoot.Finding.Target == nil {
++			break
++		}
++
++		return e.ComplexityRoot.Finding.Target(childComplexity), true
++	case "Finding.taskId":
++		if e.ComplexityRoot.Finding.TaskID == nil {
++			break
++		}
++
++		return e.ComplexityRoot.Finding.TaskID(childComplexity), true
++	case "Finding.title":
++		if e.ComplexityRoot.Finding.Title == nil {
++			break
++		}
++
++		return e.ComplexityRoot.Finding.Title(childComplexity), true
++	case "Finding.updatedAt":
++		if e.ComplexityRoot.Finding.UpdatedAt == nil {
++			break
++		}
++
++		return e.ComplexityRoot.Finding.UpdatedAt(childComplexity), true
++
+ 	case "Flow.createdAt":
+ 		if e.ComplexityRoot.Flow.CreatedAt == nil {
+ 			break
+@@ -3225,6 +3324,17 @@
+ 		}
+ 
+ 		return e.ComplexityRoot.Query.Assistants(childComplexity, args["flowId"].(int64)), true
++	case "Query.findings":
++		if e.ComplexityRoot.Query.Findings == nil {
++			break
++		}
++
++		args, err := ec.field_Query_findings_args(ctx, rawArgs)
++		if err != nil {
++			return 0, false
++		}
++
++		return e.ComplexityRoot.Query.Findings(childComplexity, args["flowId"].(int64)), true
+ 	case "Query.flow":
+ 		if e.ComplexityRoot.Query.Flow == nil {
+ 			break
+@@ -3854,6 +3964,17 @@
+ 		}
+ 
+ 		return e.ComplexityRoot.Subscription.AssistantUpdated(childComplexity, args["flowId"].(int64)), true
++	case "Subscription.findingAdded":
++		if e.ComplexityRoot.Subscription.FindingAdded == nil {
++			break
++		}
++
++		args, err := ec.field_Subscription_findingAdded_args(ctx, rawArgs)
++		if err != nil {
++			return 0, false
++		}
++
++		return e.ComplexityRoot.Subscription.FindingAdded(childComplexity, args["flowId"].(int64)), true
+ 	case "Subscription.flowCreated":
+ 		if e.ComplexityRoot.Subscription.FlowCreated == nil {
+ 			break
+@@ -5270,6 +5391,38 @@
+ 	return nil, fmt.Errorf("no field named %q was found under type DefaultProvidersConfig", field.Name)
+ }
+ 
++func (ec *executionContext) childFields_Finding(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++	switch field.Name {
++	case "id":
++		return ec.fieldContext_Finding_id(ctx, field)
++	case "flowId":
++		return ec.fieldContext_Finding_flowId(ctx, field)
++	case "taskId":
++		return ec.fieldContext_Finding_taskId(ctx, field)
++	case "subtaskId":
++		return ec.fieldContext_Finding_subtaskId(ctx, field)
++	case "category":
++		return ec.fieldContext_Finding_category(ctx, field)
++	case "title":
++		return ec.fieldContext_Finding_title(ctx, field)
++	case "target":
++		return ec.fieldContext_Finding_target(ctx, field)
++	case "severity":
++		return ec.fieldContext_Finding_severity(ctx, field)
++	case "description":
++		return ec.fieldContext_Finding_description(ctx, field)
++	case "evidence":
++		return ec.fieldContext_Finding_evidence(ctx, field)
++	case "status":
++		return ec.fieldContext_Finding_status(ctx, field)
++	case "createdAt":
++		return ec.fieldContext_Finding_createdAt(ctx, field)
++	case "updatedAt":
++		return ec.fieldContext_Finding_updatedAt(ctx, field)
++	}
++	return nil, fmt.Errorf("no field named %q was found under type Finding", field.Name)
++}
++
+ func (ec *executionContext) childFields_Flow(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+ 	switch field.Name {
+ 	case "id":
+@@ -7176,6 +7329,20 @@
+ 	return args, nil
+ }
+ 
++func (ec *executionContext) field_Query_findings_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
++	var err error
++	args := map[string]any{}
++	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "flowId",
++		func(ctx context.Context, v any) (int64, error) {
++			return ec.unmarshalNID2int64(ctx, v)
++		})
++	if err != nil {
++		return nil, err
++	}
++	args["flowId"] = arg0
++	return args, nil
++}
++
+ func (ec *executionContext) field_Query_flowFiles_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+ 	var err error
+ 	args := map[string]any{}
+@@ -7674,6 +7841,20 @@
+ 	return args, nil
+ }
+ 
++func (ec *executionContext) field_Subscription_findingAdded_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
++	var err error
++	args := map[string]any{}
++	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "flowId",
++		func(ctx context.Context, v any) (int64, error) {
++			return ec.unmarshalNID2int64(ctx, v)
++		})
++	if err != nil {
++		return nil, err
++	}
++	args["flowId"] = arg0
++	return args, nil
++}
++
+ func (ec *executionContext) field_Subscription_flowFileAdded_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+ 	var err error
+ 	args := map[string]any{}
+@@ -11185,6 +11366,305 @@
+ 	return fc, nil
+ }
+ 
++func (ec *executionContext) _Finding_id(ctx context.Context, field graphql.CollectedField, obj *model.Finding) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Finding_id(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.ID, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v int64) graphql.Marshaler {
++			return ec.marshalNID2int64(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Finding_id(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("Finding", field, false, false, errors.New("field of type ID does not have child fields"))
++}
++
++func (ec *executionContext) _Finding_flowId(ctx context.Context, field graphql.CollectedField, obj *model.Finding) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Finding_flowId(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.FlowID, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v int64) graphql.Marshaler {
++			return ec.marshalNID2int64(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Finding_flowId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("Finding", field, false, false, errors.New("field of type ID does not have child fields"))
++}
++
++func (ec *executionContext) _Finding_taskId(ctx context.Context, field graphql.CollectedField, obj *model.Finding) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Finding_taskId(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.TaskID, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v *int64) graphql.Marshaler {
++			return ec.marshalOID2ᚖint64(ctx, selections, v)
++		},
++		true,
++		false,
++	)
++}
++func (ec *executionContext) fieldContext_Finding_taskId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("Finding", field, false, false, errors.New("field of type ID does not have child fields"))
++}
++
++func (ec *executionContext) _Finding_subtaskId(ctx context.Context, field graphql.CollectedField, obj *model.Finding) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Finding_subtaskId(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.SubtaskID, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v *int64) graphql.Marshaler {
++			return ec.marshalOID2ᚖint64(ctx, selections, v)
++		},
++		true,
++		false,
++	)
++}
++func (ec *executionContext) fieldContext_Finding_subtaskId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("Finding", field, false, false, errors.New("field of type ID does not have child fields"))
++}
++
++func (ec *executionContext) _Finding_category(ctx context.Context, field graphql.CollectedField, obj *model.Finding) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Finding_category(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.Category, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v model.FindingCategory) graphql.Marshaler {
++			return ec.marshalNFindingCategory2pentagiᚋpkgᚋgraphᚋmodelᚐFindingCategory(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Finding_category(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("Finding", field, false, false, errors.New("field of type FindingCategory does not have child fields"))
++}
++
++func (ec *executionContext) _Finding_title(ctx context.Context, field graphql.CollectedField, obj *model.Finding) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Finding_title(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.Title, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
++			return ec.marshalNString2string(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Finding_title(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("Finding", field, false, false, errors.New("field of type String does not have child fields"))
++}
++
++func (ec *executionContext) _Finding_target(ctx context.Context, field graphql.CollectedField, obj *model.Finding) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Finding_target(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.Target, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
++			return ec.marshalNString2string(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Finding_target(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("Finding", field, false, false, errors.New("field of type String does not have child fields"))
++}
++
++func (ec *executionContext) _Finding_severity(ctx context.Context, field graphql.CollectedField, obj *model.Finding) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Finding_severity(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.Severity, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v *model.FindingSeverity) graphql.Marshaler {
++			return ec.marshalOFindingSeverity2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐFindingSeverity(ctx, selections, v)
++		},
++		true,
++		false,
++	)
++}
++func (ec *executionContext) fieldContext_Finding_severity(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("Finding", field, false, false, errors.New("field of type FindingSeverity does not have child fields"))
++}
++
++func (ec *executionContext) _Finding_description(ctx context.Context, field graphql.CollectedField, obj *model.Finding) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Finding_description(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.Description, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
++			return ec.marshalNString2string(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Finding_description(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("Finding", field, false, false, errors.New("field of type String does not have child fields"))
++}
++
++func (ec *executionContext) _Finding_evidence(ctx context.Context, field graphql.CollectedField, obj *model.Finding) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Finding_evidence(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.Evidence, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
++			return ec.marshalNString2string(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Finding_evidence(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("Finding", field, false, false, errors.New("field of type String does not have child fields"))
++}
++
++func (ec *executionContext) _Finding_status(ctx context.Context, field graphql.CollectedField, obj *model.Finding) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Finding_status(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.Status, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v model.FindingStatus) graphql.Marshaler {
++			return ec.marshalNFindingStatus2pentagiᚋpkgᚋgraphᚋmodelᚐFindingStatus(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Finding_status(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("Finding", field, false, false, errors.New("field of type FindingStatus does not have child fields"))
++}
++
++func (ec *executionContext) _Finding_createdAt(ctx context.Context, field graphql.CollectedField, obj *model.Finding) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Finding_createdAt(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.CreatedAt, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v time.Time) graphql.Marshaler {
++			return ec.marshalNTime2timeᚐTime(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Finding_createdAt(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("Finding", field, false, false, errors.New("field of type Time does not have child fields"))
++}
++
++func (ec *executionContext) _Finding_updatedAt(ctx context.Context, field graphql.CollectedField, obj *model.Finding) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Finding_updatedAt(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.UpdatedAt, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v time.Time) graphql.Marshaler {
++			return ec.marshalNTime2timeᚐTime(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Finding_updatedAt(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("Finding", field, false, false, errors.New("field of type Time does not have child fields"))
++}
++
+ func (ec *executionContext) _Flow_id(ctx context.Context, field graphql.CollectedField, obj *model.Flow) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+@@ -17499,6 +17979,50 @@
+ 	return fc, nil
+ }
+ 
++func (ec *executionContext) _Query_findings(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Query_findings(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			fc := graphql.GetFieldContext(ctx)
++			return ec.Resolvers.Query().Findings(ctx, fc.Args["flowId"].(int64))
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v []*model.Finding) graphql.Marshaler {
++			return ec.marshalOFinding2ᚕᚖpentagiᚋpkgᚋgraphᚋmodelᚐFindingᚄ(ctx, selections, v)
++		},
++		true,
++		false,
++	)
++}
++func (ec *executionContext) fieldContext_Query_findings(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	fc = &graphql.FieldContext{
++		Object:     "Query",
++		Field:      field,
++		IsMethod:   true,
++		IsResolver: true,
++		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.childFields_Finding(ctx, field)
++		},
++	}
++	defer func() {
++		if r := recover(); r != nil {
++			err = ec.Recover(ctx, r)
++			ec.Error(ctx, err)
++		}
++	}()
++	ctx = graphql.WithFieldContext(ctx, fc)
++	if fc.Args, err = ec.field_Query_findings_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
++		ec.Error(ctx, err)
++		return fc, err
++	}
++	return fc, nil
++}
++
+ func (ec *executionContext) _Query_terminalLogs(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+@@ -20247,6 +20771,50 @@
+ 	return fc, nil
+ }
+ 
++func (ec *executionContext) _Subscription_findingAdded(ctx context.Context, field graphql.CollectedField) (ret func(ctx context.Context) graphql.Marshaler) {
++	return graphql.ResolveFieldStream(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Subscription_findingAdded(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			fc := graphql.GetFieldContext(ctx)
++			return ec.Resolvers.Subscription().FindingAdded(ctx, fc.Args["flowId"].(int64))
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v *model.Finding) graphql.Marshaler {
++			return ec.marshalNFinding2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐFinding(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Subscription_findingAdded(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	fc = &graphql.FieldContext{
++		Object:     "Subscription",
++		Field:      field,
++		IsMethod:   true,
++		IsResolver: true,
++		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.childFields_Finding(ctx, field)
++		},
++	}
++	defer func() {
++		if r := recover(); r != nil {
++			err = ec.Recover(ctx, r)
++			ec.Error(ctx, err)
++		}
++	}()
++	ctx = graphql.WithFieldContext(ctx, fc)
++	if fc.Args, err = ec.field_Subscription_findingAdded_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
++		ec.Error(ctx, err)
++		return fc, err
++	}
++	return fc, nil
++}
++
+ func (ec *executionContext) _Subscription_terminalLogAdded(ctx context.Context, field graphql.CollectedField) (ret func(ctx context.Context) graphql.Marshaler) {
+ 	return graphql.ResolveFieldStream(
+ 		ctx,
+@@ -27025,6 +27593,105 @@
+ 	return out
+ }
+ 
++var findingImplementors = []string{"Finding"}
++
++func (ec *executionContext) _Finding(ctx context.Context, sel ast.SelectionSet, obj *model.Finding) graphql.Marshaler {
++	fields := graphql.CollectFields(ec.OperationContext, sel, findingImplementors)
++
++	out := graphql.NewFieldSet(fields)
++	deferred := make(map[string]*graphql.FieldSet)
++	for i, field := range fields {
++		switch field.Name {
++		case "__typename":
++			out.Values[i] = graphql.MarshalString("Finding")
++		case "id":
++			out.Values[i] = ec._Finding_id(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "flowId":
++			out.Values[i] = ec._Finding_flowId(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "taskId":
++			out.Values[i] = ec._Finding_taskId(ctx, field, obj)
++			if out.Values[i] == graphql.RequiredNull {
++				out.Invalids++
++			}
++		case "subtaskId":
++			out.Values[i] = ec._Finding_subtaskId(ctx, field, obj)
++			if out.Values[i] == graphql.RequiredNull {
++				out.Invalids++
++			}
++		case "category":
++			out.Values[i] = ec._Finding_category(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "title":
++			out.Values[i] = ec._Finding_title(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "target":
++			out.Values[i] = ec._Finding_target(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "severity":
++			out.Values[i] = ec._Finding_severity(ctx, field, obj)
++			if out.Values[i] == graphql.RequiredNull {
++				out.Invalids++
++			}
++		case "description":
++			out.Values[i] = ec._Finding_description(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "evidence":
++			out.Values[i] = ec._Finding_evidence(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "status":
++			out.Values[i] = ec._Finding_status(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "createdAt":
++			out.Values[i] = ec._Finding_createdAt(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "updatedAt":
++			out.Values[i] = ec._Finding_updatedAt(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		default:
++			panic("unknown field " + strconv.Quote(field.Name))
++		}
++	}
++	out.Dispatch(ctx)
++	if out.Invalids > 0 {
++		return graphql.Null
++	}
++
++	atomic.AddInt32(&ec.Deferred, int32(min(len(deferred), math.MaxInt32)))
++
++	for label, dfs := range deferred {
++		ec.ProcessDeferredGroup(graphql.DeferredGroup{
++			Label:    label,
++			Path:     graphql.GetPath(ctx),
++			FieldSet: dfs,
++			Context:  ctx,
++		})
++	}
++
++	return out
++}
++
+ var flowImplementors = []string{"Flow"}
+ 
+ func (ec *executionContext) _Flow(ctx context.Context, sel ast.SelectionSet, obj *model.Flow) graphql.Marshaler {
+@@ -29350,6 +30017,28 @@
+ 			}
+ 
+ 			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return rrm(innerCtx) })
++		case "findings":
++			field := field
++
++			innerFunc := func(ctx context.Context, fs *graphql.FieldSet) (res graphql.Marshaler) {
++				defer func() {
++					if r := recover(); r != nil {
++						ec.Error(ctx, ec.Recover(ctx, r))
++					}
++				}()
++				res = ec._Query_findings(ctx, field)
++				if res == graphql.RequiredNull {
++					atomic.AddUint32(&fs.Invalids, 1)
++				}
++				return res
++			}
++
++			rrm := func(ctx context.Context) graphql.Marshaler {
++				return ec.OperationContext.RootResolverMiddleware(ctx,
++					func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
++			}
++
++			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return rrm(innerCtx) })
+ 		case "terminalLogs":
+ 			field := field
+ 
+@@ -30558,6 +31247,8 @@
+ 		return ec._Subscription_flowFileDeleted(ctx, fields[0])
+ 	case "screenshotAdded":
+ 		return ec._Subscription_screenshotAdded(ctx, fields[0])
++	case "findingAdded":
++		return ec._Subscription_findingAdded(ctx, fields[0])
+ 	case "terminalLogAdded":
+ 		return ec._Subscription_terminalLogAdded(ctx, fields[0])
+ 	case "messageLogAdded":
+@@ -32503,6 +33194,40 @@
+ 	return ec._DefaultProvidersConfig(ctx, sel, v)
+ }
+ 
++func (ec *executionContext) marshalNFinding2pentagiᚋpkgᚋgraphᚋmodelᚐFinding(ctx context.Context, sel ast.SelectionSet, v model.Finding) graphql.Marshaler {
++	return ec._Finding(ctx, sel, &v)
++}
++
++func (ec *executionContext) marshalNFinding2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐFinding(ctx context.Context, sel ast.SelectionSet, v *model.Finding) graphql.Marshaler {
++	if v == nil {
++		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
++			graphql.AddErrorf(ctx, "the requested element is null which the schema does not allow")
++		}
++		return graphql.Null
++	}
++	return ec._Finding(ctx, sel, v)
++}
++
++func (ec *executionContext) unmarshalNFindingCategory2pentagiᚋpkgᚋgraphᚋmodelᚐFindingCategory(ctx context.Context, v any) (model.FindingCategory, error) {
++	var res model.FindingCategory
++	err := res.UnmarshalGQL(v)
++	return res, graphql.ErrorOnPath(ctx, err)
++}
++
++func (ec *executionContext) marshalNFindingCategory2pentagiᚋpkgᚋgraphᚋmodelᚐFindingCategory(ctx context.Context, sel ast.SelectionSet, v model.FindingCategory) graphql.Marshaler {
++	return v
++}
++
++func (ec *executionContext) unmarshalNFindingStatus2pentagiᚋpkgᚋgraphᚋmodelᚐFindingStatus(ctx context.Context, v any) (model.FindingStatus, error) {
++	var res model.FindingStatus
++	err := res.UnmarshalGQL(v)
++	return res, graphql.ErrorOnPath(ctx, err)
++}
++
++func (ec *executionContext) marshalNFindingStatus2pentagiᚋpkgᚋgraphᚋmodelᚐFindingStatus(ctx context.Context, sel ast.SelectionSet, v model.FindingStatus) graphql.Marshaler {
++	return v
++}
++
+ func (ec *executionContext) unmarshalNFloat2float64(ctx context.Context, v any) (float64, error) {
+ 	res, err := graphql.UnmarshalFloatContext(ctx, v)
+ 	return res, graphql.ErrorOnPath(ctx, err)
+@@ -33961,6 +34686,41 @@
+ 	_ = ctx
+ 	res := graphql.MarshalBoolean(*v)
+ 	return res
++}
++
++func (ec *executionContext) marshalOFinding2ᚕᚖpentagiᚋpkgᚋgraphᚋmodelᚐFindingᚄ(ctx context.Context, sel ast.SelectionSet, v []*model.Finding) graphql.Marshaler {
++	if v == nil {
++		return graphql.Null
++	}
++	ret := graphql.MarshalSliceConcurrently(ctx, len(v), 0, false, func(ctx context.Context, i int) graphql.Marshaler {
++		fc := graphql.GetFieldContext(ctx)
++		fc.Result = &v[i]
++		return ec.marshalNFinding2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐFinding(ctx, sel, v[i])
++	})
++
++	for _, e := range ret {
++		if e == graphql.Null {
++			return graphql.Null
++		}
++	}
++
++	return ret
++}
++
++func (ec *executionContext) unmarshalOFindingSeverity2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐFindingSeverity(ctx context.Context, v any) (*model.FindingSeverity, error) {
++	if v == nil {
++		return nil, nil
++	}
++	var res = new(model.FindingSeverity)
++	err := res.UnmarshalGQL(v)
++	return res, graphql.ErrorOnPath(ctx, err)
++}
++
++func (ec *executionContext) marshalOFindingSeverity2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐFindingSeverity(ctx context.Context, sel ast.SelectionSet, v *model.FindingSeverity) graphql.Marshaler {
++	if v == nil {
++		return graphql.Null
++	}
++	return v
+ }
+ 
+ func (ec *executionContext) unmarshalOFloat2ᚖfloat64(ctx context.Context, v any) (*float64, error) {
+diff --git a/backend/pkg/graph/model/models_gen.go b/backend/pkg/graph/model/models_gen.go
+--- a/backend/pkg/graph/model/models_gen.go	2026-12-29 17:23:46
++++ b/backend/pkg/graph/model/models_gen.go	2026-12-29 17:21:31
+@@ -205,6 +205,22 @@
+ 	Xai       *ProviderConfig `json:"xai,omitempty"`
+ }
+ 
++type Finding struct {
++	ID          int64            `json:"id"`
++	FlowID      int64            `json:"flowId"`
++	TaskID      *int64           `json:"taskId,omitempty"`
++	SubtaskID   *int64           `json:"subtaskId,omitempty"`
++	Category    FindingCategory  `json:"category"`
++	Title       string           `json:"title"`
++	Target      string           `json:"target"`
++	Severity    *FindingSeverity `json:"severity,omitempty"`
++	Description string           `json:"description"`
++	Evidence    string           `json:"evidence"`
++	Status      FindingStatus    `json:"status"`
++	CreatedAt   time.Time        `json:"createdAt"`
++	UpdatedAt   time.Time        `json:"updatedAt"`
++}
++
+ type Flow struct {
+ 	ID        int64       `json:"id"`
+ 	UserID    int64       `json:"userId"`
+@@ -872,6 +888,185 @@
+ }
+ 
+ func (e AgentType) MarshalJSON() ([]byte, error) {
++	var buf bytes.Buffer
++	e.MarshalGQL(&buf)
++	return buf.Bytes(), nil
++}
++
++type FindingCategory string
++
++const (
++	FindingCategoryTarget        FindingCategory = "target"
++	FindingCategoryAttackSurface FindingCategory = "attack_surface"
++	FindingCategoryVulnerability FindingCategory = "vulnerability"
++	FindingCategoryNote          FindingCategory = "note"
++)
++
++var AllFindingCategory = []FindingCategory{
++	FindingCategoryTarget,
++	FindingCategoryAttackSurface,
++	FindingCategoryVulnerability,
++	FindingCategoryNote,
++}
++
++func (e FindingCategory) IsValid() bool {
++	switch e {
++	case FindingCategoryTarget, FindingCategoryAttackSurface, FindingCategoryVulnerability, FindingCategoryNote:
++		return true
++	}
++	return false
++}
++
++func (e FindingCategory) String() string {
++	return string(e)
++}
++
++func (e *FindingCategory) UnmarshalGQL(v any) error {
++	str, ok := v.(string)
++	if !ok {
++		return fmt.Errorf("enums must be strings")
++	}
++
++	*e = FindingCategory(str)
++	if !e.IsValid() {
++		return fmt.Errorf("%s is not a valid FindingCategory", str)
++	}
++	return nil
++}
++
++func (e FindingCategory) MarshalGQL(w io.Writer) {
++	fmt.Fprint(w, strconv.Quote(e.String()))
++}
++
++func (e *FindingCategory) UnmarshalJSON(b []byte) error {
++	s, err := strconv.Unquote(string(b))
++	if err != nil {
++		return err
++	}
++	return e.UnmarshalGQL(s)
++}
++
++func (e FindingCategory) MarshalJSON() ([]byte, error) {
++	var buf bytes.Buffer
++	e.MarshalGQL(&buf)
++	return buf.Bytes(), nil
++}
++
++type FindingSeverity string
++
++const (
++	FindingSeverityInfo     FindingSeverity = "info"
++	FindingSeverityLow      FindingSeverity = "low"
++	FindingSeverityMedium   FindingSeverity = "medium"
++	FindingSeverityHigh     FindingSeverity = "high"
++	FindingSeverityCritical FindingSeverity = "critical"
++)
++
++var AllFindingSeverity = []FindingSeverity{
++	FindingSeverityInfo,
++	FindingSeverityLow,
++	FindingSeverityMedium,
++	FindingSeverityHigh,
++	FindingSeverityCritical,
++}
++
++func (e FindingSeverity) IsValid() bool {
++	switch e {
++	case FindingSeverityInfo, FindingSeverityLow, FindingSeverityMedium, FindingSeverityHigh, FindingSeverityCritical:
++		return true
++	}
++	return false
++}
++
++func (e FindingSeverity) String() string {
++	return string(e)
++}
++
++func (e *FindingSeverity) UnmarshalGQL(v any) error {
++	str, ok := v.(string)
++	if !ok {
++		return fmt.Errorf("enums must be strings")
++	}
++
++	*e = FindingSeverity(str)
++	if !e.IsValid() {
++		return fmt.Errorf("%s is not a valid FindingSeverity", str)
++	}
++	return nil
++}
++
++func (e FindingSeverity) MarshalGQL(w io.Writer) {
++	fmt.Fprint(w, strconv.Quote(e.String()))
++}
++
++func (e *FindingSeverity) UnmarshalJSON(b []byte) error {
++	s, err := strconv.Unquote(string(b))
++	if err != nil {
++		return err
++	}
++	return e.UnmarshalGQL(s)
++}
++
++func (e FindingSeverity) MarshalJSON() ([]byte, error) {
++	var buf bytes.Buffer
++	e.MarshalGQL(&buf)
++	return buf.Bytes(), nil
++}
++
++type FindingStatus string
++
++const (
++	FindingStatusOpen          FindingStatus = "open"
++	FindingStatusConfirmed     FindingStatus = "confirmed"
++	FindingStatusFalsePositive FindingStatus = "false_positive"
++	FindingStatusFixed         FindingStatus = "fixed"
++)
++
++var AllFindingStatus = []FindingStatus{
++	FindingStatusOpen,
++	FindingStatusConfirmed,
++	FindingStatusFalsePositive,
++	FindingStatusFixed,
++}
++
++func (e FindingStatus) IsValid() bool {
++	switch e {
++	case FindingStatusOpen, FindingStatusConfirmed, FindingStatusFalsePositive, FindingStatusFixed:
++		return true
++	}
++	return false
++}
++
++func (e FindingStatus) String() string {
++	return string(e)
++}
++
++func (e *FindingStatus) UnmarshalGQL(v any) error {
++	str, ok := v.(string)
++	if !ok {
++		return fmt.Errorf("enums must be strings")
++	}
++
++	*e = FindingStatus(str)
++	if !e.IsValid() {
++		return fmt.Errorf("%s is not a valid FindingStatus", str)
++	}
++	return nil
++}
++
++func (e FindingStatus) MarshalGQL(w io.Writer) {
++	fmt.Fprint(w, strconv.Quote(e.String()))
++}
++
++func (e *FindingStatus) UnmarshalJSON(b []byte) error {
++	s, err := strconv.Unquote(string(b))
++	if err != nil {
++		return err
++	}
++	return e.UnmarshalGQL(s)
++}
++
++func (e FindingStatus) MarshalJSON() ([]byte, error) {
+ 	var buf bytes.Buffer
+ 	e.MarshalGQL(&buf)
+ 	return buf.Bytes(), nil
+diff --git a/backend/pkg/graph/schema.graphqls b/backend/pkg/graph/schema.graphqls
+--- a/backend/pkg/graph/schema.graphqls	2026-12-29 17:23:46
++++ b/backend/pkg/graph/schema.graphqls	2026-12-29 17:17:08
+@@ -426,6 +426,44 @@
+   createdAt: Time!
+ }
+ 
++enum FindingCategory {
++  target
++  attack_surface
++  vulnerability
++  note
++}
++
++enum FindingSeverity {
++  info
++  low
++  medium
++  high
++  critical
++}
++
++enum FindingStatus {
++  open
++  confirmed
++  false_positive
++  fixed
++}
++
++type Finding {
++  id: ID!
++  flowId: ID!
++  taskId: ID
++  subtaskId: ID
++  category: FindingCategory!
++  title: String!
++  target: String!
++  severity: FindingSeverity
++  description: String!
++  evidence: String!
++  status: FindingStatus!
++  createdAt: Time!
++  updatedAt: Time!
++}
++
+ type FlowFile {
+   id: String!
+   flowId: ID!
+@@ -1076,6 +1114,7 @@
+   tasks(flowId: ID!): [Task!]
+   flowFiles(flowId: ID!): [FlowFile!]!
+   screenshots(flowId: ID!): [Screenshot!]
++  findings(flowId: ID!): [Finding!]
+   terminalLogs(flowId: ID!): [TerminalLog!]
+   messageLogs(flowId: ID!): [MessageLog!]
+   agentLogs(flowId: ID!): [AgentLog!]
+@@ -1213,6 +1252,7 @@
+ 
+   # Log events
+   screenshotAdded(flowId: ID!): Screenshot!
++  findingAdded(flowId: ID!): Finding!
+   terminalLogAdded(flowId: ID!): TerminalLog!
+   messageLogAdded(flowId: ID!): MessageLog!
+   messageLogUpdated(flowId: ID!): MessageLog!
+diff --git a/backend/pkg/graph/schema.resolvers.go b/backend/pkg/graph/schema.resolvers.go
+--- a/backend/pkg/graph/schema.resolvers.go	2026-12-29 17:23:46
++++ b/backend/pkg/graph/schema.resolvers.go	2026-12-29 17:18:46
+@@ -1603,6 +1603,26 @@
+ 	return converter.ConvertScreenshots(screenshots), nil
+ }
+ 
++// Findings is the resolver for the findings field.
++func (r *queryResolver) Findings(ctx context.Context, flowID int64) ([]*model.Finding, error) {
++	uid, err := validatePermissionWithFlowID(ctx, "findings.view", flowID, r.DB)
++	if err != nil {
++		return nil, err
++	}
++
++	r.Logger.WithFields(logrus.Fields{
++		"uid":  uid,
++		"flow": flowID,
++	}).Debug("get findings")
++
++	findings, err := r.DB.GetFlowFindings(ctx, flowID)
++	if err != nil {
++		return nil, err
++	}
++
++	return converter.ConvertFindings(findings), nil
++}
++
+ // TerminalLogs is the resolver for the terminalLogs field.
+ func (r *queryResolver) TerminalLogs(ctx context.Context, flowID int64) ([]*model.TerminalLog, error) {
+ 	uid, err := validatePermissionWithFlowID(ctx, "termlogs.view", flowID, r.DB)
+@@ -2901,6 +2921,16 @@
+ 	}
+ 
+ 	return r.Subscriptions.NewFlowSubscriber(uid, flowID).ScreenshotAdded(ctx)
++}
++
++// FindingAdded is the resolver for the findingAdded field.
++func (r *subscriptionResolver) FindingAdded(ctx context.Context, flowID int64) (<-chan *model.Finding, error) {
++	uid, err := validatePermissionWithFlowID(ctx, "findings.subscribe", flowID, r.DB)
++	if err != nil {
++		return nil, err
++	}
++
++	return r.Subscriptions.NewFlowSubscriber(uid, flowID).FindingAdded(ctx)
+ }
+ 
+ // TerminalLogAdded is the resolver for the terminalLogAdded field.
+diff --git a/backend/pkg/graph/subscriptions/controller.go b/backend/pkg/graph/subscriptions/controller.go
+--- a/backend/pkg/graph/subscriptions/controller.go	2026-12-29 17:23:45
++++ b/backend/pkg/graph/subscriptions/controller.go	2026-12-29 17:17:17
+@@ -58,6 +58,7 @@
+ 	FlowFileUpdated(ctx context.Context) (<-chan *model.FlowFile, error)
+ 	FlowFileDeleted(ctx context.Context) (<-chan *model.FlowFile, error)
+ 	ScreenshotAdded(ctx context.Context) (<-chan *model.Screenshot, error)
++	FindingAdded(ctx context.Context) (<-chan *model.Finding, error)
+ 	TerminalLogAdded(ctx context.Context) (<-chan *model.TerminalLog, error)
+ 	MessageLogAdded(ctx context.Context) (<-chan *model.MessageLog, error)
+ 	MessageLogUpdated(ctx context.Context) (<-chan *model.MessageLog, error)
+@@ -121,6 +122,7 @@
+ 	FlowFileUpdated(ctx context.Context, file *model.FlowFile)
+ 	FlowFileDeleted(ctx context.Context, file *model.FlowFile)
+ 	ScreenshotAdded(ctx context.Context, screenshot database.Screenshot)
++	FindingAdded(ctx context.Context, finding database.FlowFinding)
+ 	TerminalLogAdded(ctx context.Context, terminalLog database.Termlog)
+ 	MessageLogAdded(ctx context.Context, messageLog database.Msglog)
+ 	MessageLogUpdated(ctx context.Context, messageLog database.Msglog)
+@@ -207,6 +209,7 @@
+ 	flowFileUpdated     Channel[*model.FlowFile]
+ 	flowFileDeleted     Channel[*model.FlowFile]
+ 	screenshotAdded     Channel[*model.Screenshot]
++	findingAdded        Channel[*model.Finding]
+ 	terminalLogAdded    Channel[*model.TerminalLog]
+ 	messageLogAdded     Channel[*model.MessageLog]
+ 	messageLogUpdated   Channel[*model.MessageLog]
+@@ -264,6 +267,7 @@
+ 		flowFileUpdated:     NewChannel[*model.FlowFile](),
+ 		flowFileDeleted:     NewChannel[*model.FlowFile](),
+ 		screenshotAdded:     NewChannel[*model.Screenshot](),
++		findingAdded:        NewChannel[*model.Finding](),
+ 		terminalLogAdded:    NewChannel[*model.TerminalLog](),
+ 		messageLogAdded:     NewChannel[*model.MessageLog](),
+ 		messageLogUpdated:   NewChannel[*model.MessageLog](),
+diff --git a/backend/pkg/graph/subscriptions/publisher.go b/backend/pkg/graph/subscriptions/publisher.go
+--- a/backend/pkg/graph/subscriptions/publisher.go	2026-12-29 17:23:45
++++ b/backend/pkg/graph/subscriptions/publisher.go	2026-12-29 17:17:17
+@@ -88,6 +88,10 @@
+ 	p.ctrl.screenshotAdded.Publish(ctx, p.flowID, converter.ConvertScreenshot(screenshot))
+ }
+ 
++func (p *flowPublisher) FindingAdded(ctx context.Context, finding database.FlowFinding) {
++	p.ctrl.findingAdded.Publish(ctx, p.flowID, converter.ConvertFinding(finding))
++}
++
+ func (p *flowPublisher) TerminalLogAdded(ctx context.Context, terminalLog database.Termlog) {
+ 	p.ctrl.terminalLogAdded.Publish(ctx, p.flowID, converter.ConvertTerminalLog(terminalLog))
+ }
+diff --git a/backend/pkg/graph/subscriptions/subscriber.go b/backend/pkg/graph/subscriptions/subscriber.go
+--- a/backend/pkg/graph/subscriptions/subscriber.go	2026-12-29 17:23:45
++++ b/backend/pkg/graph/subscriptions/subscriber.go	2026-12-29 17:17:17
+@@ -88,6 +88,10 @@
+ 	return s.ctrl.screenshotAdded.Subscribe(ctx, s.flowID), nil
+ }
+ 
++func (s *flowSubscriber) FindingAdded(ctx context.Context) (<-chan *model.Finding, error) {
++	return s.ctrl.findingAdded.Subscribe(ctx, s.flowID), nil
++}
++
+ func (s *flowSubscriber) TerminalLogAdded(ctx context.Context) (<-chan *model.TerminalLog, error) {
+ 	return s.ctrl.terminalLogAdded.Subscribe(ctx, s.flowID), nil
+ }
+diff --git a/backend/pkg/tools/args.go b/backend/pkg/tools/args.go
+--- a/backend/pkg/tools/args.go	2026-12-29 17:23:46
++++ b/backend/pkg/tools/args.go	2026-12-29 17:18:28
+@@ -73,6 +73,15 @@
+ 	Message         string       `json:"message" jsonschema:"required,title=HTTP request message" jsonschema_description:"Engagement-log entry — a 1-2 short sentence running commentary describing the request you are sending and what you are testing. Written in the engagement language declared by your system prompt."`
+ }
+ 
++type RecordFinding struct {
++	Category    String `json:"category" jsonschema:"required,type=string,enum=target,enum=attack_surface,enum=vulnerability,enum=note" jsonschema_description:"What kind of finding this is. 'target' — a host/domain/IP/URL that is in scope. 'attack_surface' — an exposed port, service, endpoint, technology or subdomain. 'vulnerability' — a confirmed weakness (set severity). 'note' — anything else worth keeping."`
++	Title       String `json:"title" jsonschema:"required" jsonschema_description:"Short one-line title of the finding."`
++	Target      String `json:"target" jsonschema:"required" jsonschema_description:"The host/URL/IP this finding belongs to, so findings can be grouped by target."`
++	Severity    String `json:"severity,omitempty" jsonschema:"type=string,enum=info,enum=low,enum=medium,enum=high,enum=critical" jsonschema_description:"Severity of a vulnerability finding (info/low/medium/high/critical). Leave empty for non-vulnerability categories."`
++	Description String `json:"description" jsonschema:"required" jsonschema_description:"What was found and why it matters."`
++	Evidence    String `json:"evidence,omitempty" jsonschema_description:"Supporting evidence — request/response snippet, command output, or a short proof."`
++}
++
+ type Browser struct {
+ 	Url     string        `json:"url" jsonschema:"required" jsonschema_description:"URL to open in the browser"`
+ 	Action  BrowserAction `json:"action" jsonschema:"required,type=string,enum=markdown,enum=html,enum=links" jsonschema_description:"Action to perform in the browser. 'markdown' - Returns the content of the page in markdown format. 'html' - Returns the content of the page in html format. 'links' - Get the list of all URLs on the page to be used in later calls (e.g., open search results after the initial search lookup)."`
+diff --git a/backend/pkg/tools/finding.go b/backend/pkg/tools/finding.go
+new file mode 100644
+--- /dev/null
++++ b/backend/pkg/tools/finding.go	2026-12-29 17:18:31
+@@ -0,0 +1,99 @@
++package tools
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++
++	"github.com/sirupsen/logrus"
++)
++
++var findingCategories = map[string]struct{}{
++	"target":         {},
++	"attack_surface": {},
++	"vulnerability":  {},
++	"note":           {},
++}
++
++var findingSeverities = map[string]struct{}{
++	"info":     {},
++	"low":      {},
++	"medium":   {},
++	"high":     {},
++	"critical": {},
++}
++
++// recordFindingTool writes a structured finding to the flow's findings register
++// so the engagement's targets, attack surface and vulnerabilities are documented
++// as the run progresses, not just buried in tool output.
++type recordFindingTool struct {
++	flowID    int64
++	taskID    *int64
++	subtaskID *int64
++	fdp       FindingProvider
++}
++
++func NewRecordFindingTool(flowID int64, taskID, subtaskID *int64, fdp FindingProvider) Tool {
++	return &recordFindingTool{
++		flowID:    flowID,
++		taskID:    taskID,
++		subtaskID: subtaskID,
++		fdp:       fdp,
++	}
++}
++
++func (t *recordFindingTool) IsAvailable() bool { return t.fdp != nil }
++
++func (t *recordFindingTool) Handle(ctx context.Context, name string, args json.RawMessage) (string, error) {
++	if name != RecordFindingToolName {
++		return "", fmt.Errorf("unknown tool: %s", name)
++	}
++	if !t.IsAvailable() {
++		return "", fmt.Errorf("findings register is not available")
++	}
++
++	var action RecordFinding
++	if err := json.Unmarshal(args, &action); err != nil {
++		return "", fmt.Errorf("failed to unmarshal %s arguments: %w", name, err)
++	}
++
++	category := action.Category.String()
++	if _, ok := findingCategories[category]; !ok {
++		return "", fmt.Errorf("unknown finding category %q; use one of: target, attack_surface, vulnerability, note", category)
++	}
++
++	severity := action.Severity.String()
++	if severity != "" {
++		if _, ok := findingSeverities[severity]; !ok {
++			return "", fmt.Errorf("unknown finding severity %q; use one of: info, low, medium, high, critical", severity)
++		}
++	}
++
++	title := action.Title.String()
++	if title == "" {
++		return "", fmt.Errorf("finding title is required")
++	}
++
++	var severityPtr *string
++	if severity != "" {
++		severityPtr = &severity
++	}
++
++	id, err := t.fdp.PutFinding(
++		ctx,
++		category,
++		title,
++		action.Target.String(),
++		severityPtr,
++		action.Description.String(),
++		action.Evidence.String(),
++		t.taskID,
++		t.subtaskID,
++	)
++	if err != nil {
++		logrus.WithContext(ctx).WithError(err).Error("failed to record finding")
++		return "", fmt.Errorf("failed to record finding: %w", err)
++	}
++
++	return fmt.Sprintf("Finding #%d recorded (%s: %s).", id, category, title), nil
++}
+diff --git a/backend/pkg/tools/registry.go b/backend/pkg/tools/registry.go
+--- a/backend/pkg/tools/registry.go	2026-12-29 17:23:46
++++ b/backend/pkg/tools/registry.go	2026-12-29 17:18:34
+@@ -22,6 +22,7 @@
+ 	MemoristResultToolName     = "memorist_result"
+ 	BrowserToolName            = "browser"
+ 	HTTPRequestToolName        = "http_request"
++	RecordFindingToolName      = "record_finding"
+ 	GoogleToolName             = "google"
+ 	DuckDuckGoToolName         = "duckduckgo"
+ 	TavilyToolName             = "tavily"
+@@ -110,6 +111,7 @@
+ 	MemoristResultToolName:     StoreAgentResultToolType,
+ 	BrowserToolName:            SearchNetworkToolType,
+ 	HTTPRequestToolName:        SearchNetworkToolType,
++	RecordFindingToolName:      StoreVectorDbToolType,
+ 	GoogleToolName:             SearchNetworkToolType,
+ 	DuckDuckGoToolName:         SearchNetworkToolType,
+ 	TavilyToolName:             SearchNetworkToolType,
+@@ -223,6 +225,13 @@
+ 		Name:        BrowserToolName,
+ 		Description: "Opens a browser to look for additional information from the web site",
+ 		Parameters:  reflector.Reflect(&Browser{}),
++	},
++	RecordFindingToolName: {
++		Name: RecordFindingToolName,
++		Description: "Record a structured finding in the engagement's findings register so it is documented and categorized as the run progresses. " +
++			"Call this whenever you confirm a target, an attack-surface item (port, service, endpoint, technology, subdomain), a vulnerability, or a notable note. " +
++			"Findings are grouped by category and by target in the Findings tab; use the same target string for findings that belong together.",
++		Parameters: reflector.Reflect(&RecordFinding{}),
+ 	},
+ 	HTTPRequestToolName: {
+ 		Name: HTTPRequestToolName,
+diff --git a/backend/pkg/tools/tools.go b/backend/pkg/tools/tools.go
+--- a/backend/pkg/tools/tools.go	2026-12-29 17:23:46
++++ b/backend/pkg/tools/tools.go	2026-12-29 17:18:41
+@@ -88,6 +88,16 @@
+ 	PutScreenshot(ctx context.Context, name, url string, taskID, subtaskID *int64) (int64, error)
+ }
+ 
++type FindingProvider interface {
++	PutFinding(
++		ctx context.Context,
++		category, title, target string,
++		severity *string,
++		description, evidence string,
++		taskID, subtaskID *int64,
++	) (int64, error)
++}
++
+ type AgentLogProvider interface {
+ 	PutLog(
+ 		ctx context.Context,
+@@ -173,6 +183,7 @@
+ 	userID int64
+ 	flowID int64
+ 	scp    ScreenshotProvider
++	fdp    FindingProvider
+ 	alp    AgentLogProvider
+ 	mlp    MsgLogProvider
+ 	slp    SearchLogProvider
+@@ -350,6 +361,7 @@
+ 	SetEmbedder(embedder embeddings.Embedder)
+ 	SetFunctions(functions *Functions)
+ 	SetScreenshotProvider(sp ScreenshotProvider)
++	SetFindingProvider(fdp FindingProvider)
+ 	SetAgentLogProvider(alp AgentLogProvider)
+ 	SetMsgLogProvider(mlp MsgLogProvider)
+ 	SetSearchLogProvider(slp SearchLogProvider)
+@@ -494,6 +506,10 @@
+ 	fte.scp = scp
+ }
+ 
++func (fte *flowToolsExecutor) SetFindingProvider(fdp FindingProvider) {
++	fte.fdp = fdp
++}
++
+ func (fte *flowToolsExecutor) SetAgentLogProvider(alp AgentLogProvider) {
+ 	fte.alp = alp
+ }
+@@ -1115,6 +1131,12 @@
+ 		summarizer: cfg.Summarizer,
+ 	}
+ 
++	recordFinding := NewRecordFindingTool(fte.flowID, &cfg.TaskID, &cfg.SubtaskID, fte.fdp)
++	if recordFinding.IsAvailable() {
++		ce.definitions = append(ce.definitions, registryDefinitions[RecordFindingToolName])
++		ce.handlers[RecordFindingToolName] = recordFinding.Handle
++	}
++
+ 	if fte.cfg.AskUser {
+ 		ce.definitions = append(ce.definitions, registryDefinitions[AskUserToolName])
+ 		ce.handlers[AskUserToolName] = cfg.Barrier
+@@ -1465,6 +1487,12 @@
+ 	if httpRequest.IsAvailable() {
+ 		ce.definitions = append(ce.definitions, registryDefinitions[HTTPRequestToolName])
+ 		ce.handlers[HTTPRequestToolName] = httpRequest.Handle
++	}
++
++	recordFinding := NewRecordFindingTool(fte.flowID, cfg.TaskID, cfg.SubtaskID, fte.fdp)
++	if recordFinding.IsAvailable() {
++		ce.definitions = append(ce.definitions, registryDefinitions[RecordFindingToolName])
++		ce.handlers[RecordFindingToolName] = recordFinding.Handle
+ 	}
+ 
+ 	guide := NewGuideTool(
+diff --git a/backend/sqlc/models/findings.sql b/backend/sqlc/models/findings.sql
+new file mode 100644
+--- /dev/null
++++ b/backend/sqlc/models/findings.sql	2026-12-29 17:11:18
+@@ -0,0 +1,30 @@
++-- name: GetFlowFindings :many
++SELECT
++  f.*
++FROM flow_findings f
++INNER JOIN flows fl ON f.flow_id = fl.id
++WHERE f.flow_id = $1 AND fl.deleted_at IS NULL
++ORDER BY f.created_at ASC, f.id ASC;
++
++-- name: GetFinding :one
++SELECT
++  f.*
++FROM flow_findings f
++WHERE f.id = $1;
++
++-- name: CreateFinding :one
++INSERT INTO flow_findings (
++  flow_id,
++  task_id,
++  subtask_id,
++  category,
++  title,
++  target,
++  severity,
++  description,
++  evidence
++)
++VALUES (
++  $1, $2, $3, $4, $5, $6, $7, $8, $9
++)
++RETURNING *;
+\ No newline at end of file
+diff --git a/frontend/e2e/mocks/cassettes/flows.ts b/frontend/e2e/mocks/cassettes/flows.ts
+--- a/frontend/e2e/mocks/cassettes/flows.ts	2026-12-29 17:23:45
++++ b/frontend/e2e/mocks/cassettes/flows.ts	2026-12-29 17:22:32
+@@ -143,6 +143,7 @@
+     terminalLogs: TerminalLogFragmentFragment[] = [],
+ ): ResultOf<typeof FlowDocument> => ({
+     agentLogs: [],
++    findings: [],
+     flow,
+     messageLogs,
+     screenshots: [],
+@@ -384,6 +385,7 @@
+ 
+ const flowTabsData: ResultOf<typeof FlowDocument> = {
+     agentLogs: [TABS_AGENT_LOG],
++    findings: [],
+     flow: FLOW_A,
+     messageLogs: [],
+     screenshots: [TABS_SCREENSHOT, TABS_SCREENSHOT_NEWER, TABS_SCREENSHOT_NEWEST],
+diff --git a/frontend/graphql-schema.graphql b/frontend/graphql-schema.graphql
+--- a/frontend/graphql-schema.graphql	2026-12-29 17:23:46
++++ b/frontend/graphql-schema.graphql	2026-12-29 17:21:50
+@@ -103,6 +103,21 @@
+     url
+     createdAt
+ }
++fragment findingFragment on Finding {
++    id
++    flowId
++    taskId
++    subtaskId
++    category
++    title
++    target
++    severity
++    description
++    evidence
++    status
++    createdAt
++    updatedAt
++}
+ 
+ fragment flowFileFragment on FlowFile {
+     id
+@@ -854,6 +869,9 @@
+     screenshots(flowId: $id) {
+         ...screenshotFragment
+     }
++    findings(flowId: $id) {
++        ...findingFragment
++    }
+     terminalLogs(flowId: $id) {
+         ...terminalLogFragment
+     }
+@@ -1281,6 +1299,11 @@
+ subscription screenshotAdded($flowId: ID!) {
+     screenshotAdded(flowId: $flowId) {
+         ...screenshotFragment
++    }
++}
++subscription findingAdded($flowId: ID!) {
++    findingAdded(flowId: $flowId) {
++        ...findingFragment
+     }
+ }
+ 
+diff --git a/frontend/src/features/flows/findings/flow-findings.tsx b/frontend/src/features/flows/findings/flow-findings.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/features/flows/findings/flow-findings.tsx	2026-12-29 17:23:31
+@@ -0,0 +1,223 @@
++import { ChevronDown, ListChecks, Search, X } from 'lucide-react';
++import { useMemo, useState } from 'react';
++
++import { Badge } from '@/components/ui/badge';
++import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
++import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
++import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
++import { FindingCategory, type FindingFragmentFragment, FindingSeverity, FindingStatus } from '@/graphql/types';
++import { useFlow } from '@/providers/flow-provider';
++
++const CATEGORY_ORDER: FindingCategory[] = [
++    FindingCategory.Target,
++    FindingCategory.AttackSurface,
++    FindingCategory.Vulnerability,
++    FindingCategory.Note,
++];
++
++const CATEGORY_LABELS: Record<FindingCategory, string> = {
++    [FindingCategory.AttackSurface]: 'Attack Surface',
++    [FindingCategory.Note]: 'Notes',
++    [FindingCategory.Target]: 'Targets',
++    [FindingCategory.Vulnerability]: 'Vulnerabilities',
++};
++
++const SEVERITY_ORDER: Record<FindingSeverity, number> = {
++    [FindingSeverity.Critical]: 0,
++    [FindingSeverity.High]: 1,
++    [FindingSeverity.Info]: 4,
++    [FindingSeverity.Low]: 3,
++    [FindingSeverity.Medium]: 2,
++};
++
++const SEVERITY_CLASS: Record<FindingSeverity, string> = {
++    [FindingSeverity.Critical]: 'bg-destructive text-white',
++    [FindingSeverity.High]: 'bg-orange-600 text-white',
++    [FindingSeverity.Info]: 'bg-muted text-muted-foreground',
++    [FindingSeverity.Low]: 'bg-sky-600 text-white',
++    [FindingSeverity.Medium]: 'bg-amber-600 text-white',
++};
++
++const STATUS_LABELS: Record<FindingStatus, string> = {
++    [FindingStatus.Confirmed]: 'Confirmed',
++    [FindingStatus.FalsePositive]: 'False positive',
++    [FindingStatus.Fixed]: 'Fixed',
++    [FindingStatus.Open]: 'Open',
++};
++
++function FindingCard({ finding }: { finding: FindingFragmentFragment }) {
++    const [isOpen, setIsOpen] = useState(false);
++
++    return (
++        <Collapsible
++            className="border-border rounded-md border"
++            onOpenChange={setIsOpen}
++            open={isOpen}
++        >
++            <CollapsibleTrigger asChild>
++                <button
++                    className="hover:bg-muted/50 flex w-full items-center gap-2 px-3 py-2 text-left"
++                    type="button"
++                >
++                    <ChevronDown className={`size-4 shrink-0 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
++                    <span className="min-w-0 flex-1 truncate text-sm font-medium">{finding.title}</span>
++                    {finding.severity && <Badge className={SEVERITY_CLASS[finding.severity]}>{finding.severity}</Badge>}
++                    <Badge variant="outline">{STATUS_LABELS[finding.status]}</Badge>
++                </button>
++            </CollapsibleTrigger>
++            <CollapsibleContent>
++                <div className="border-border space-y-2 border-t px-3 py-2 text-sm">
++                    {finding.description && <p className="whitespace-pre-wrap">{finding.description}</p>}
++                    {finding.evidence && (
++                        <div>
++                            <div className="text-muted-foreground mb-1 text-xs font-medium uppercase">Evidence</div>
++                            <pre className="bg-muted max-h-64 overflow-auto rounded p-2 text-xs whitespace-pre-wrap">
++                                {finding.evidence}
++                            </pre>
++                        </div>
++                    )}
++                </div>
++            </CollapsibleContent>
++        </Collapsible>
++    );
++}
++
++function FlowFindings() {
++    const { flowData } = useFlow();
++    const findings = useMemo(() => flowData?.findings ?? [], [flowData?.findings]);
++    const [search, setSearch] = useState('');
++
++    const filtered = useMemo(() => {
++        const query = search.toLowerCase().trim();
++
++        if (!query) {
++            return findings;
++        }
++
++        return findings.filter(
++            (finding) =>
++                finding.title.toLowerCase().includes(query) ||
++                finding.target.toLowerCase().includes(query) ||
++                finding.description.toLowerCase().includes(query) ||
++                finding.evidence.toLowerCase().includes(query),
++        );
++    }, [findings, search]);
++
++    // Group by category, then by target within each category.
++    const grouped = useMemo(() => {
++        const byCategory = new Map<FindingCategory, Map<string, FindingFragmentFragment[]>>();
++
++        for (const finding of filtered) {
++            const target = finding.target.trim() || '(no target)';
++
++            if (!byCategory.has(finding.category)) {
++                byCategory.set(finding.category, new Map());
++            }
++
++            const byTarget = byCategory.get(finding.category)!;
++
++            if (!byTarget.has(target)) {
++                byTarget.set(target, []);
++            }
++
++            byTarget.get(target)!.push(finding);
++        }
++
++        return CATEGORY_ORDER.filter((category) => byCategory.has(category)).map((category) => {
++            const byTarget = byCategory.get(category)!;
++            const targets = Array.from(byTarget.entries())
++                .map(([target, items]) => ({
++                    items: [...items].sort(
++                        (a, b) =>
++                            severityRank(a.severity) - severityRank(b.severity) ||
++                            a.createdAt.localeCompare(b.createdAt),
++                    ),
++                    target,
++                }))
++                .sort((a, b) => a.target.localeCompare(b.target));
++
++            return { category, targets };
++        });
++    }, [filtered]);
++
++    if (findings.length === 0) {
++        return (
++            <Empty>
++                <EmptyHeader>
++                    <EmptyMedia variant="icon">
++                        <ListChecks />
++                    </EmptyMedia>
++                    <EmptyTitle>No findings recorded yet</EmptyTitle>
++                    <EmptyDescription>
++                        Findings will appear here as the agent records targets, attack surface and vulnerabilities
++                    </EmptyDescription>
++                </EmptyHeader>
++            </Empty>
++        );
++    }
++
++    return (
++        <div className="flex h-full flex-col">
++            <div className="bg-background sticky top-0 z-10 pb-4">
++                <div className="p-px">
++                    <InputGroup>
++                        <InputGroupAddon>
++                            <Search />
++                        </InputGroupAddon>
++                        <InputGroupInput
++                            autoComplete="off"
++                            onChange={(event) => setSearch(event.target.value)}
++                            placeholder="Search findings..."
++                            type="text"
++                            value={search}
++                        />
++                        {search && (
++                            <InputGroupAddon align="inline-end">
++                                <InputGroupButton
++                                    aria-label="Clear finding search"
++                                    onClick={() => setSearch('')}
++                                    type="button"
++                                >
++                                    <X />
++                                </InputGroupButton>
++                            </InputGroupAddon>
++                        )}
++                    </InputGroup>
++                </div>
++            </div>
++            <div className="flex-1 space-y-6 overflow-y-auto pb-4">
++                {grouped.map(({ category, targets }) => (
++                    <section key={category}>
++                        <h3 className="mb-2 text-sm font-semibold">
++                            {CATEGORY_LABELS[category]}{' '}
++                            <span className="text-muted-foreground font-normal">
++                                ({targets.reduce((sum, group) => sum + group.items.length, 0)})
++                            </span>
++                        </h3>
++                        <div className="space-y-4">
++                            {targets.map(({ items, target }) => (
++                                <div key={target}>
++                                    <div className="text-muted-foreground mb-1 font-mono text-xs">{target}</div>
++                                    <div className="space-y-2">
++                                        {items.map((finding) => (
++                                            <FindingCard
++                                                finding={finding}
++                                                key={finding.id}
++                                            />
++                                        ))}
++                                    </div>
++                                </div>
++                            ))}
++                        </div>
++                    </section>
++                ))}
++            </div>
++        </div>
++    );
++}
++
++function severityRank(severity: FindingSeverity | null): number {
++    return severity ? SEVERITY_ORDER[severity] : 99;
++}
++
++export default FlowFindings;
+diff --git a/frontend/src/features/flows/flow-tabs.tsx b/frontend/src/features/flows/flow-tabs.tsx
+--- a/frontend/src/features/flows/flow-tabs.tsx	2026-12-29 17:23:45
++++ b/frontend/src/features/flows/flow-tabs.tsx	2026-12-29 17:22:15
+@@ -5,6 +5,7 @@
+ import FlowAgents from '@/features/flows/agents/flow-agents';
+ import FlowDashboard from '@/features/flows/dashboard/flow-dashboard';
+ import FlowFiles from '@/features/flows/files/flow-files';
++import FlowFindings from '@/features/flows/findings/flow-findings';
+ import FlowAssistantMessages from '@/features/flows/messages/flow-assistant-messages';
+ import FlowAutomationMessages from '@/features/flows/messages/flow-automation-messages';
+ import FlowScreenshots from '@/features/flows/screenshots/flow-screenshots';
+@@ -51,6 +52,7 @@
+                         <TabsTrigger value="vectorStores">Vector Store</TabsTrigger>
+                         <TabsTrigger value="files">Files</TabsTrigger>
+                         <TabsTrigger value="screenshots">Screenshots</TabsTrigger>
++                        <TabsTrigger value="findings">Findings</TabsTrigger>
+                     </TabsList>
+                     <ScrollBar orientation="horizontal" />
+                 </ScrollArea>
+@@ -128,6 +130,13 @@
+                 value="screenshots"
+             >
+                 <FlowScreenshots />
++            </TabsContent>
++
++            <TabsContent
++                className="mt-1 flex-1 overflow-auto pr-4"
++                value="findings"
++            >
++                <FlowFindings />
+             </TabsContent>
+         </Tabs>
+     );
+diff --git a/frontend/src/graphql/types.ts b/frontend/src/graphql/types.ts
+--- a/frontend/src/graphql/types.ts	2026-12-29 17:23:46
++++ b/frontend/src/graphql/types.ts	2026-12-29 17:21:54
+@@ -93,6 +93,28 @@
+     question: string;
+ };
+ 
++export enum FindingCategory {
++    AttackSurface = 'attack_surface',
++    Note = 'note',
++    Target = 'target',
++    Vulnerability = 'vulnerability',
++}
++
++export enum FindingSeverity {
++    Critical = 'critical',
++    High = 'high',
++    Info = 'info',
++    Low = 'low',
++    Medium = 'medium',
++}
++
++export enum FindingStatus {
++    Confirmed = 'confirmed',
++    FalsePositive = 'false_positive',
++    Fixed = 'fixed',
++    Open = 'open',
++}
++
+ export enum KnowledgeAnswerType {
+     Code = 'code',
+     Guide = 'guide',
+@@ -436,6 +458,22 @@
+     createdAt: string;
+ };
+ 
++export type FindingFragmentFragment = {
++    id: string;
++    flowId: string;
++    taskId: string | null;
++    subtaskId: string | null;
++    category: FindingCategory;
++    title: string;
++    target: string;
++    severity: FindingSeverity | null;
++    description: string;
++    evidence: string;
++    status: FindingStatus;
++    createdAt: string;
++    updatedAt: string;
++};
++
+ export type FlowFileFragmentFragment = {
+     id: string;
+     flowId: string;
+@@ -876,6 +914,7 @@
+     flow: FlowFragmentFragment;
+     tasks: Array<TaskFragmentFragment> | null;
+     screenshots: Array<ScreenshotFragmentFragment> | null;
++    findings: Array<FindingFragmentFragment> | null;
+     terminalLogs: Array<TerminalLogFragmentFragment> | null;
+     messageLogs: Array<MessageLogFragmentFragment> | null;
+     agentLogs: Array<AgentLogFragmentFragment> | null;
+@@ -1345,6 +1384,12 @@
+ 
+ export type ScreenshotAddedSubscription = { screenshotAdded: ScreenshotFragmentFragment };
+ 
++export type FindingAddedSubscriptionVariables = Exact<{
++    flowId: string | number;
++}>;
++
++export type FindingAddedSubscription = { findingAdded: FindingFragmentFragment };
++
+ export type AgentLogAddedSubscriptionVariables = Exact<{
+     flowId: string | number;
+ }>;
+@@ -1829,6 +1874,34 @@
+         },
+     ],
+ } as unknown as DocumentNode<ScreenshotFragmentFragment, unknown>;
++export const FindingFragmentFragmentDoc = {
++    kind: 'Document',
++    definitions: [
++        {
++            kind: 'FragmentDefinition',
++            name: { kind: 'Name', value: 'findingFragment' },
++            typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'Finding' } },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    { kind: 'Field', name: { kind: 'Name', value: 'id' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'flowId' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'taskId' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'subtaskId' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'category' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'title' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'target' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'severity' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'description' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'evidence' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'status' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'createdAt' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'updatedAt' } },
++                ],
++            },
++        },
++    ],
++} as unknown as DocumentNode<FindingFragmentFragment, unknown>;
+ export const FlowFileFragmentFragmentDoc = {
+     kind: 'Document',
+     definitions: [
+@@ -5426,6 +5499,21 @@
+                     },
+                     {
+                         kind: 'Field',
++                        name: { kind: 'Name', value: 'findings' },
++                        arguments: [
++                            {
++                                kind: 'Argument',
++                                name: { kind: 'Name', value: 'flowId' },
++                                value: { kind: 'Variable', name: { kind: 'Name', value: 'id' } },
++                            },
++                        ],
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [{ kind: 'FragmentSpread', name: { kind: 'Name', value: 'findingFragment' } }],
++                        },
++                    },
++                    {
++                        kind: 'Field',
+                         name: { kind: 'Name', value: 'terminalLogs' },
+                         arguments: [
+                             {
+@@ -5633,6 +5721,29 @@
+         },
+         {
+             kind: 'FragmentDefinition',
++            name: { kind: 'Name', value: 'findingFragment' },
++            typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'Finding' } },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    { kind: 'Field', name: { kind: 'Name', value: 'id' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'flowId' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'taskId' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'subtaskId' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'category' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'title' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'target' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'severity' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'description' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'evidence' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'status' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'createdAt' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'updatedAt' } },
++                ],
++            },
++        },
++        {
++            kind: 'FragmentDefinition',
+             name: { kind: 'Name', value: 'terminalLogFragment' },
+             typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'TerminalLog' } },
+             selectionSet: {
+@@ -10760,6 +10871,66 @@
+         },
+     ],
+ } as unknown as DocumentNode<ScreenshotAddedSubscription, ScreenshotAddedSubscriptionVariables>;
++export const FindingAddedDocument = {
++    kind: 'Document',
++    definitions: [
++        {
++            kind: 'OperationDefinition',
++            operation: 'subscription',
++            name: { kind: 'Name', value: 'findingAdded' },
++            variableDefinitions: [
++                {
++                    kind: 'VariableDefinition',
++                    variable: { kind: 'Variable', name: { kind: 'Name', value: 'flowId' } },
++                    type: { kind: 'NonNullType', type: { kind: 'NamedType', name: { kind: 'Name', value: 'ID' } } },
++                },
++            ],
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'findingAdded' },
++                        arguments: [
++                            {
++                                kind: 'Argument',
++                                name: { kind: 'Name', value: 'flowId' },
++                                value: { kind: 'Variable', name: { kind: 'Name', value: 'flowId' } },
++                            },
++                        ],
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [{ kind: 'FragmentSpread', name: { kind: 'Name', value: 'findingFragment' } }],
++                        },
++                    },
++                ],
++            },
++        },
++        {
++            kind: 'FragmentDefinition',
++            name: { kind: 'Name', value: 'findingFragment' },
++            typeCondition: { kind: 'NamedType', name: { kind: 'Name', value: 'Finding' } },
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    { kind: 'Field', name: { kind: 'Name', value: 'id' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'flowId' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'taskId' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'subtaskId' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'category' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'title' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'target' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'severity' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'description' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'evidence' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'status' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'createdAt' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'updatedAt' } },
++                ],
++            },
++        },
++    ],
++} as unknown as DocumentNode<FindingAddedSubscription, FindingAddedSubscriptionVariables>;
+ export const AgentLogAddedDocument = {
+     kind: 'Document',
+     definitions: [
+diff --git a/frontend/src/hooks/use-flow-tab-detection.ts b/frontend/src/hooks/use-flow-tab-detection.ts
+--- a/frontend/src/hooks/use-flow-tab-detection.ts	2026-12-29 17:23:45
++++ b/frontend/src/hooks/use-flow-tab-detection.ts	2026-12-29 17:23:01
+@@ -7,7 +7,16 @@
+ 
+ export const CENTRAL_TAB_VALUES = ['automation', 'assistant', 'dashboard'];
+ 
+-export const SIDE_TAB_VALUES = ['terminal', 'tasks', 'agents', 'tools', 'vectorStores', 'files', 'screenshots'];
++export const SIDE_TAB_VALUES = [
++    'terminal',
++    'tasks',
++    'agents',
++    'tools',
++    'vectorStores',
++    'files',
++    'screenshots',
++    'findings',
++];
+ 
+ export const FLOW_TAB_VALUES = [...CENTRAL_TAB_VALUES, ...SIDE_TAB_VALUES];
+ 
+diff --git a/frontend/src/lib/apollo.ts b/frontend/src/lib/apollo.ts
+--- a/frontend/src/lib/apollo.ts	2026-12-29 17:23:45
++++ b/frontend/src/lib/apollo.ts	2026-12-29 17:23:00
+@@ -121,6 +121,7 @@
+     assistantLogAdded: 'assistantLogs',
+     assistantLogUpdated: 'assistantLogs',
+     assistantUpdated: 'assistants',
++    findingAdded: 'findings',
+     flowCreated: 'flows',
+     flowDeleted: 'flows',
+     flowFileAdded: 'flowFiles',
+@@ -546,6 +547,7 @@
+ 
+ export const APPEND_ONLY_LIST_FIELDS = new Set([
+     'agentLogs',
++    'findings',
+     'messageLogs',
+     'screenshots',
+     'searchLogs',
+@@ -571,6 +573,7 @@
+     agentLogs: ['flowId'],
+     assistantLogs: ['flowId', 'assistantId'],
+     assistants: ['flowId'],
++    findings: ['flowId'],
+     flowFiles: ['flowId'],
+     knowledgeDocuments: ['filter', 'withContent'],
+     messageLogs: ['flowId'],
+diff --git a/frontend/src/lib/list-order.ts b/frontend/src/lib/list-order.ts
+--- a/frontend/src/lib/list-order.ts	2026-12-29 17:23:45
++++ b/frontend/src/lib/list-order.ts	2026-12-29 17:22:04
+@@ -6,6 +6,7 @@
+     apiTokens: 'newestFirst',
+     assistantLogs: 'chronological',
+     assistants: 'newestFirst',
++    findings: 'chronological',
+     flowFiles: 'unmirrored',
+     flows: 'newestFirst',
+     flowTemplates: 'newestFirst',
+diff --git a/frontend/src/providers/flow-provider.tsx b/frontend/src/providers/flow-provider.tsx
+--- a/frontend/src/providers/flow-provider.tsx	2026-12-29 17:23:45
++++ b/frontend/src/providers/flow-provider.tsx	2026-12-29 17:23:00
+@@ -18,6 +18,7 @@
+     CallAssistantDocument,
+     CreateAssistantDocument,
+     DeleteAssistantDocument,
++    FindingAddedDocument,
+     FlowDocument,
+     FlowUpdatedDocument,
+     MessageLogAddedDocument,
+@@ -241,6 +242,7 @@
+     useSubscription(TaskCreatedDocument, { skip: subscriptionSkip, variables: subscriptionVariables });
+     useSubscription(TaskUpdatedDocument, { skip: subscriptionSkip, variables: subscriptionVariables });
+     useSubscription(ScreenshotAddedDocument, { skip: subscriptionSkip, variables: subscriptionVariables });
++    useSubscription(FindingAddedDocument, { skip: subscriptionSkip, variables: subscriptionVariables });
+     useSubscription(TerminalLogAddedDocument, { skip: subscriptionSkip, variables: subscriptionVariables });
+     useSubscription(MessageLogUpdatedDocument, { skip: subscriptionSkip, variables: subscriptionVariables });
+     useSubscription(MessageLogAddedDocument, { skip: subscriptionSkip, variables: subscriptionVariables });

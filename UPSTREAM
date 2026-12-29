@@ -10,4 +10,4 @@ BASE_IMAGE=vxcontrol/pentagi:latest-ce
 GO_IMAGE=golang:1.26-bookworm
 # DB migration level present in this upstream pin (goose version_id).
 # Build is schema-safe only when your live DB goose_db_version MAX == this.
-MIGRATION_LEVEL=20260722
+MIGRATION_LEVEL=20260723

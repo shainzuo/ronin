@@ -3,6 +3,31 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.17.0] - 2026-12-29
+### Added
+- **Findings register** — a new **Findings** tab in the flow view (right after
+  Screenshots) that documents the engagement's discoveries as the run progresses,
+  grouped by category and by target (core/patches/0023-flow-findings.patch).
+  **Why:** while a flow or assistant task runs, the agents find many targets,
+  attack surfaces and vulnerabilities, but that material only existed as prose in
+  tool output — there was no single, organized place to see it.
+  - Backend: new `flow_findings` table (migration `20260723`) with
+    `category` (target / attack_surface / vulnerability / note), `title`,
+    `target`, optional `severity` (info/low/medium/high/critical), `description`,
+    `evidence`, `status` (open/confirmed/false_positive/fixed), and task/subtask
+    links. New `findings(flowId)` query + `findingAdded(flowId)` subscription,
+    with `findings.view` / `findings.subscribe` privileges seeded for both roles.
+  - New `record_finding` agent tool (pentester + primary executors) so the agent
+    writes structured findings as it confirms them; findings are published live
+    to the tab via the subscription.
+  - Frontend: Findings tab groups by category → target, with severity/status
+    badges, collapsible description + evidence, and a search box. Findings are
+    appended live (Apollo cache config + chronological list order).
+  - No upstream pin move; migration level bumped to `20260723`. Verified:
+    typecheck + lint + prettier clean; built + deployed `ronin:internal`; goose at
+    `20260723`, `flow_findings` table present, privileges seeded, `record_finding`
+    in the binary, findings code in the bundle, container healthy.
+
 ## [0.16.1] - 2026-12-29
 ### Fixed
 - The generation status pill now **floats** at the bottom of the assistant
