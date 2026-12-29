@@ -1,0 +1,1718 @@
+diff --git a/backend/pkg/approval/approval.go b/backend/pkg/approval/approval.go
+new file mode 100644
+index 0000000..2b12276
+--- /dev/null
++++ b/backend/pkg/approval/approval.go
+@@ -0,0 +1,207 @@
++// Package approval is an optional, off-by-default human-in-the-loop (HITL) gate
++// for the agent's external tool boundary. When enabled (AGENT_MANUAL_APPROVAL),
++// an external-boundary tool call (MCP, web/search) pauses before it runs and
++// waits for an operator to approve it from the flow UI. The agent chain blocks
++// until the operator answers or the flow is stopped.
++//
++// It is a generic capability (the "approve before acting" gate is standard
++// agent-safety practice), implemented originally for Ronin. Off by default, so
++// an automatic run is byte-identical to one without this package.
++package approval
++
++import (
++	"context"
++	"errors"
++	"sync"
++	"sync/atomic"
++)
++
++// ErrDenied reports that the operator declined the tool call.
++var ErrDenied = errors.New("tool call denied by operator")
++
++// ErrStopped reports that the flow stopped while the call was awaiting approval.
++var ErrStopped = errors.New("flow stopped while awaiting approval")
++
++// ErrNoPending reports that there is no pending approval for the given id.
++var ErrNoPending = errors.New("no pending approval")
++
++// Decision is the operator's answer to a pending approval.
++type Decision int
++
++const (
++	// Pending means the operator has not answered yet.
++	Pending Decision = iota
++	// Approved means the operator allowed the tool call to run.
++	Approved
++	// Denied means the operator refused the tool call.
++	Denied
++)
++
++// Request is one pending tool-call approval surfaced to the operator.
++type Request struct {
++	// ID identifies this approval request (the tool-call id).
++	ID string
++	// Tool is the tool name the agent wants to run.
++	Tool string
++	// Args is the raw JSON arguments the agent passed.
++	Args string
++	// TaskID / SubtaskID locate the call in the flow (may be nil).
++	TaskID    *int64
++	SubtaskID *int64
++}
++
++// pending is one in-flight approval the executor is blocked on.
++type pending struct {
++	req      Request
++	decision chan Decision
++	// closed guards the decision channel against a double send (operator answer
++	// racing a flow stop).
++	closed atomic.Bool
++}
++
++// Broker tracks pending approvals per flow. A nil *Broker is a safe no-op, so
++// callers need not branch.
++type Broker struct {
++	enabled bool
++
++	mu      sync.Mutex
++	pending map[int64]map[string]*pending // flowID -> requestID -> pending
++}
++
++var (
++	once   sync.Once
++	global *Broker
++)
++
++// Init builds the process-global broker once. Configuration is fixed at startup,
++// so the first caller's params are representative (the same contract guardrails
++// and the shared anonymizer replacer rely on).
++func Init(enabled bool) {
++	once.Do(func() { global = newBroker(enabled) })
++}
++
++// Default returns the process-global broker, or nil if Init was never called.
++// A nil receiver is a no-op on every method.
++func Default() *Broker {
++	return global
++}
++
++func newBroker(enabled bool) *Broker {
++	return &Broker{
++		enabled: enabled,
++		pending: make(map[int64]map[string]*pending),
++	}
++}
++
++// Enabled reports whether manual approval is active. Safe on a nil receiver.
++func (b *Broker) Enabled() bool {
++	return b != nil && b.enabled
++}
++
++// Request registers a pending approval for the flow and blocks until the operator
++// answers, the flow's context is cancelled, or the broker is torn down. It returns
++// nil when the operator approved, ErrDenied when declined, and ErrStopped when the
++// flow stopped while waiting.
++//
++// The caller must pass a context that is cancelled when the flow stops; that is
++// what unblocks a waiting call on Stop.
++func (b *Broker) Request(ctx context.Context, flowID int64, req Request) error {
++	if !b.Enabled() {
++		return nil
++	}
++
++	p := &pending{req: req, decision: make(chan Decision, 1)}
++
++	b.mu.Lock()
++	if b.pending[flowID] == nil {
++		b.pending[flowID] = make(map[string]*pending)
++	}
++	b.pending[flowID][req.ID] = p
++	b.mu.Unlock()
++
++	defer b.remove(flowID, req.ID)
++
++	select {
++	case d := <-p.decision:
++		switch d {
++		case Approved:
++			return nil
++		case Denied:
++			return ErrDenied
++		default:
++			return ErrDenied
++		}
++	case <-ctx.Done():
++		return ErrStopped
++	}
++}
++
++// Resolve delivers the operator's decision to a pending approval. It returns
++// ErrNoPending when the id is unknown (already answered, or the flow stopped).
++func (b *Broker) Resolve(flowID int64, requestID string, decision Decision) error {
++	if !b.Enabled() {
++		return ErrNoPending
++	}
++
++	b.mu.Lock()
++	p := b.pending[flowID][requestID]
++	b.mu.Unlock()
++
++	if p == nil {
++		return ErrNoPending
++	}
++
++	if p.closed.CompareAndSwap(false, true) {
++		p.decision <- decision
++	}
++
++	return nil
++}
++
++// List returns the pending approvals for a flow, for the UI to render.
++func (b *Broker) List(flowID int64) []Request {
++	if !b.Enabled() {
++		return nil
++	}
++
++	b.mu.Lock()
++	defer b.mu.Unlock()
++
++	out := make([]Request, 0, len(b.pending[flowID]))
++	for _, p := range b.pending[flowID] {
++		out = append(out, p.req)
++	}
++
++	return out
++}
++
++// CancelFlow unblocks every pending approval for a flow (used when the flow
++// stops). Each waiting Request returns ErrStopped.
++func (b *Broker) CancelFlow(flowID int64) {
++	if !b.Enabled() {
++		return
++	}
++
++	b.mu.Lock()
++	pendings := b.pending[flowID]
++	delete(b.pending, flowID)
++	b.mu.Unlock()
++
++	for _, p := range pendings {
++		if p.closed.CompareAndSwap(false, true) {
++			p.decision <- Denied
++		}
++	}
++}
++
++func (b *Broker) remove(flowID int64, requestID string) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++
++	if m := b.pending[flowID]; m != nil {
++		delete(m, requestID)
++		if len(m) == 0 {
++			delete(b.pending, flowID)
++		}
++	}
++}
+\ No newline at end of file
+diff --git a/backend/pkg/approval/approval_test.go b/backend/pkg/approval/approval_test.go
+new file mode 100644
+index 0000000..b40e63f
+--- /dev/null
++++ b/backend/pkg/approval/approval_test.go
+@@ -0,0 +1,167 @@
++package approval
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++)
++
++func TestDisabledBrokerIsNoop(t *testing.T) {
++	b := newBroker(false)
++
++	if b.Enabled() {
++		t.Fatal("disabled broker reports Enabled")
++	}
++
++	if err := b.Request(context.Background(), 1, Request{ID: "x"}); err != nil {
++		t.Fatalf("disabled Request returned %v, want nil", err)
++	}
++
++	if got := b.List(1); got != nil {
++		t.Fatalf("disabled List returned %v, want nil", got)
++	}
++
++	if err := b.Resolve(1, "x", Approved); !errors.Is(err, ErrNoPending) {
++		t.Fatalf("disabled Resolve returned %v, want ErrNoPending", err)
++	}
++}
++
++func TestNilBrokerIsNoop(t *testing.T) {
++	var b *Broker
++
++	if b.Enabled() {
++		t.Fatal("nil broker reports Enabled")
++	}
++
++	if err := b.Request(context.Background(), 1, Request{ID: "x"}); err != nil {
++		t.Fatalf("nil Request returned %v, want nil", err)
++	}
++}
++
++func TestRequestBlocksUntilApproved(t *testing.T) {
++	b := newBroker(true)
++	ctx := context.Background()
++
++	done := make(chan error, 1)
++	go func() {
++		done <- b.Request(ctx, 7, Request{ID: "call-1", Tool: "mcp__x__y"})
++	}()
++
++	// Wait until the request is registered.
++	deadline := time.Now().Add(2 * time.Second)
++	for len(b.List(7)) == 0 {
++		if time.Now().After(deadline) {
++			t.Fatal("request never became pending")
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++
++	if err := b.Resolve(7, "call-1", Approved); err != nil {
++		t.Fatalf("Resolve returned %v", err)
++	}
++
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("Request returned %v, want nil", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("Request did not unblock after approval")
++	}
++}
++
++func TestRequestReturnsErrDenied(t *testing.T) {
++	b := newBroker(true)
++
++	done := make(chan error, 1)
++	go func() {
++		done <- b.Request(context.Background(), 8, Request{ID: "call-2"})
++	}()
++
++	deadline := time.Now().Add(2 * time.Second)
++	for len(b.List(8)) == 0 {
++		if time.Now().After(deadline) {
++			t.Fatal("request never became pending")
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++
++	if err := b.Resolve(8, "call-2", Denied); err != nil {
++		t.Fatalf("Resolve returned %v", err)
++	}
++
++	select {
++	case err := <-done:
++		if !errors.Is(err, ErrDenied) {
++			t.Fatalf("Request returned %v, want ErrDenied", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("Request did not unblock after denial")
++	}
++}
++
++func TestCancelFlowUnblocksPending(t *testing.T) {
++	b := newBroker(true)
++
++	done := make(chan error, 1)
++	go func() {
++		done <- b.Request(context.Background(), 9, Request{ID: "call-3"})
++	}()
++
++	deadline := time.Now().Add(2 * time.Second)
++	for len(b.List(9)) == 0 {
++		if time.Now().After(deadline) {
++			t.Fatal("request never became pending")
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++
++	b.CancelFlow(9)
++
++	select {
++	case err := <-done:
++		if !errors.Is(err, ErrDenied) {
++			t.Fatalf("Request returned %v, want ErrDenied after CancelFlow", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("Request did not unblock after CancelFlow")
++	}
++}
++
++func TestRequestUnblocksOnContextCancel(t *testing.T) {
++	b := newBroker(true)
++	ctx, cancel := context.WithCancel(context.Background())
++
++	done := make(chan error, 1)
++	go func() {
++		done <- b.Request(ctx, 10, Request{ID: "call-4"})
++	}()
++
++	deadline := time.Now().Add(2 * time.Second)
++	for len(b.List(10)) == 0 {
++		if time.Now().After(deadline) {
++			t.Fatal("request never became pending")
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++
++	cancel()
++
++	select {
++	case err := <-done:
++		if !errors.Is(err, ErrStopped) {
++			t.Fatalf("Request returned %v, want ErrStopped", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("Request did not unblock after context cancel")
++	}
++}
++
++func TestResolveUnknownReturnsErrNoPending(t *testing.T) {
++	b := newBroker(true)
++
++	if err := b.Resolve(99, "nope", Approved); !errors.Is(err, ErrNoPending) {
++		t.Fatalf("Resolve returned %v, want ErrNoPending", err)
++	}
++}
+\ No newline at end of file
+diff --git a/backend/pkg/config/config.go b/backend/pkg/config/config.go
+index bc3fc7e..1ba668b 100644
+--- a/backend/pkg/config/config.go
++++ b/backend/pkg/config/config.go
+@@ -370,6 +370,13 @@ type Config struct {
+ 	GuardrailsEnabled bool   `env:"GUARDRAILS_ENABLED" envDefault:"false"`
+ 	GuardrailsAction  string `env:"GUARDRAILS_ACTION" envDefault:"warn"`
+ 
++	// === Agent manual approval (HITL) ===
++	// Off by default. When on, an external-boundary tool call (MCP, web/search)
++	// pauses before it runs and waits for an operator to approve it from the flow
++	// UI. The agent chain blocks until the operator answers or the flow is stopped.
++	// Off keeps behavior byte-identical to an automatic run.
++	AgentManualApproval bool `env:"AGENT_MANUAL_APPROVAL" envDefault:"false"`
++
+ 	// PgxPool is the shared pgxpool.Pool for all pgvector stores. Populated by
+ 	// main after pool creation; NOT sourced from environment variables.
+ 	PgxPool *pgxpool.Pool `env:"-"`
+diff --git a/backend/pkg/controller/flow.go b/backend/pkg/controller/flow.go
+index 39e2930..86ae458 100644
+--- a/backend/pkg/controller/flow.go
++++ b/backend/pkg/controller/flow.go
+@@ -12,6 +12,7 @@ import (
+ 	"sync/atomic"
+ 	"time"
+ 
++	"pentagi/pkg/approval"
+ 	"pentagi/pkg/cast"
+ 	"pentagi/pkg/config"
+ 	"pentagi/pkg/database"
+@@ -971,6 +972,9 @@ func (fw *flowWorker) Stop(ctx context.Context) error {
+ 	fw.taskRuns.cancel()
+ 	fw.stopReports()
+ 	fw.killFlowCommands(ctx)
++	// Unblock any tool call awaiting manual approval so Stop never wedges on a
++	// pending approval the operator never answered.
++	approval.Default().CancelFlow(fw.flowCtx.FlowID)
+ 
+ 	timer := time.NewTimer(stopTaskTimeout)
+ 	defer timer.Stop()
+diff --git a/backend/pkg/graph/generated.go b/backend/pkg/graph/generated.go
+index 08bf261..6f1ceff 100644
+--- a/backend/pkg/graph/generated.go
++++ b/backend/pkg/graph/generated.go
+@@ -404,6 +404,7 @@ type ComplexityRoot struct {
+ 		PutUserInput            func(childComplexity int, flowID int64, input string, modelProvider *string, resourceIds []int64) int
+ 		RenameFlow              func(childComplexity int, flowID int64, title string) int
+ 		RenameKnowledgeDocument func(childComplexity int, id string, question string) int
++		ResolveApproval         func(childComplexity int, flowID int64, requestID string, approved bool) int
+ 		StopAssistant           func(childComplexity int, flowID int64, assistantID int64) int
+ 		StopFlow                func(childComplexity int, flowID int64) int
+ 		TestAgent               func(childComplexity int, typeArg model.ProviderType, agentType model.AgentConfigType, agent model.AgentConfig, simple *model.AgentConfig) int
+@@ -417,6 +418,14 @@ type ComplexityRoot struct {
+ 		ValidatePrompt          func(childComplexity int, typeArg model.PromptType, template string) int
+ 	}
+ 
++	PendingApproval struct {
++		Args      func(childComplexity int) int
++		ID        func(childComplexity int) int
++		SubtaskID func(childComplexity int) int
++		TaskID    func(childComplexity int) int
++		Tool      func(childComplexity int) int
++	}
++
+ 	PromptValidationResult struct {
+ 		Details   func(childComplexity int) int
+ 		ErrorType func(childComplexity int) int
+@@ -523,6 +532,7 @@ type ComplexityRoot struct {
+ 		KnowledgeDocuments              func(childComplexity int, filter *model.KnowledgeFilter, withContent bool) int
+ 		McpServers                      func(childComplexity int) int
+ 		MessageLogs                     func(childComplexity int, flowID int64) int
++		PendingApprovals                func(childComplexity int, flowID int64) int
+ 		Providers                       func(childComplexity int) int
+ 		Resources                       func(childComplexity int, path *string, recursive *bool) int
+ 		Screenshots                     func(childComplexity int, flowID int64) int
+@@ -582,13 +592,14 @@ type ComplexityRoot struct {
+ 	}
+ 
+ 	Settings struct {
+-		AgentCostLimitUsd  func(childComplexity int) int
+-		AskUser            func(childComplexity int) int
+-		AssistantUseAgents func(childComplexity int) int
+-		Debug              func(childComplexity int) int
+-		DockerInside       func(childComplexity int) int
+-		IsDevelopMode      func(childComplexity int) int
+-		Version            func(childComplexity int) int
++		AgentCostLimitUsd   func(childComplexity int) int
++		AgentManualApproval func(childComplexity int) int
++		AskUser             func(childComplexity int) int
++		AssistantUseAgents  func(childComplexity int) int
++		Debug               func(childComplexity int) int
++		DockerInside        func(childComplexity int) int
++		IsDevelopMode       func(childComplexity int) int
++		Version             func(childComplexity int) int
+ 	}
+ 
+ 	Subscription struct {
+@@ -801,6 +812,7 @@ type MutationResolver interface {
+ 	CreateFlow(ctx context.Context, modelProvider string, input string, resourceIds []int64) (*model.Flow, error)
+ 	PutUserInput(ctx context.Context, flowID int64, input string, modelProvider *string, resourceIds []int64) (model.ResultType, error)
+ 	StopFlow(ctx context.Context, flowID int64) (model.ResultType, error)
++	ResolveApproval(ctx context.Context, flowID int64, requestID string, approved bool) (model.ResultType, error)
+ 	FinishFlow(ctx context.Context, flowID int64) (model.ResultType, error)
+ 	DeleteFlow(ctx context.Context, flowID int64) (model.ResultType, error)
+ 	RenameFlow(ctx context.Context, flowID int64, title string) (model.ResultType, error)
+@@ -849,6 +861,7 @@ type QueryResolver interface {
+ 	VectorStoreLogs(ctx context.Context, flowID int64) ([]*model.VectorStoreLog, error)
+ 	ToolCallLogs(ctx context.Context, flowID int64) ([]*model.ToolCallLog, error)
+ 	AssistantLogs(ctx context.Context, flowID int64, assistantID int64) ([]*model.AssistantLog, error)
++	PendingApprovals(ctx context.Context, flowID int64) ([]*model.PendingApproval, error)
+ 	UsageStatsTotal(ctx context.Context) (*model.UsageStats, error)
+ 	UsageStatsByPeriod(ctx context.Context, period model.UsageStatsPeriod, timezone *string) ([]*model.DailyUsageStats, error)
+ 	UsageStatsByProvider(ctx context.Context) ([]*model.ProviderUsageStats, error)
+@@ -2615,6 +2628,17 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
+ 		}
+ 
+ 		return e.ComplexityRoot.Mutation.RenameKnowledgeDocument(childComplexity, args["id"].(string), args["question"].(string)), true
++	case "Mutation.resolveApproval":
++		if e.ComplexityRoot.Mutation.ResolveApproval == nil {
++			break
++		}
++
++		args, err := ec.field_Mutation_resolveApproval_args(ctx, rawArgs)
++		if err != nil {
++			return 0, false
++		}
++
++		return e.ComplexityRoot.Mutation.ResolveApproval(childComplexity, args["flowId"].(int64), args["requestId"].(string), args["approved"].(bool)), true
+ 	case "Mutation.stopAssistant":
+ 		if e.ComplexityRoot.Mutation.StopAssistant == nil {
+ 			break
+@@ -2737,6 +2761,37 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
+ 
+ 		return e.ComplexityRoot.Mutation.ValidatePrompt(childComplexity, args["type"].(model.PromptType), args["template"].(string)), true
+ 
++	case "PendingApproval.args":
++		if e.ComplexityRoot.PendingApproval.Args == nil {
++			break
++		}
++
++		return e.ComplexityRoot.PendingApproval.Args(childComplexity), true
++	case "PendingApproval.id":
++		if e.ComplexityRoot.PendingApproval.ID == nil {
++			break
++		}
++
++		return e.ComplexityRoot.PendingApproval.ID(childComplexity), true
++	case "PendingApproval.subtaskId":
++		if e.ComplexityRoot.PendingApproval.SubtaskID == nil {
++			break
++		}
++
++		return e.ComplexityRoot.PendingApproval.SubtaskID(childComplexity), true
++	case "PendingApproval.taskId":
++		if e.ComplexityRoot.PendingApproval.TaskID == nil {
++			break
++		}
++
++		return e.ComplexityRoot.PendingApproval.TaskID(childComplexity), true
++	case "PendingApproval.tool":
++		if e.ComplexityRoot.PendingApproval.Tool == nil {
++			break
++		}
++
++		return e.ComplexityRoot.PendingApproval.Tool(childComplexity), true
++
+ 	case "PromptValidationResult.details":
+ 		if e.ComplexityRoot.PromptValidationResult.Details == nil {
+ 			break
+@@ -3280,6 +3335,17 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
+ 		}
+ 
+ 		return e.ComplexityRoot.Query.MessageLogs(childComplexity, args["flowId"].(int64)), true
++	case "Query.pendingApprovals":
++		if e.ComplexityRoot.Query.PendingApprovals == nil {
++			break
++		}
++
++		args, err := ec.field_Query_pendingApprovals_args(ctx, rawArgs)
++		if err != nil {
++			return 0, false
++		}
++
++		return e.ComplexityRoot.Query.PendingApprovals(childComplexity, args["flowId"].(int64)), true
+ 	case "Query.providers":
+ 		if e.ComplexityRoot.Query.Providers == nil {
+ 			break
+@@ -3647,6 +3713,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
+ 		}
+ 
+ 		return e.ComplexityRoot.Settings.AgentCostLimitUsd(childComplexity), true
++	case "Settings.agentManualApproval":
++		if e.ComplexityRoot.Settings.AgentManualApproval == nil {
++			break
++		}
++
++		return e.ComplexityRoot.Settings.AgentManualApproval(childComplexity), true
+ 	case "Settings.askUser":
+ 		if e.ComplexityRoot.Settings.AskUser == nil {
+ 			break
+@@ -5508,6 +5580,22 @@ func (ec *executionContext) childFields_ModelUsageStats(ctx context.Context, fie
+ 	return nil, fmt.Errorf("no field named %q was found under type ModelUsageStats", field.Name)
+ }
+ 
++func (ec *executionContext) childFields_PendingApproval(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++	switch field.Name {
++	case "id":
++		return ec.fieldContext_PendingApproval_id(ctx, field)
++	case "tool":
++		return ec.fieldContext_PendingApproval_tool(ctx, field)
++	case "args":
++		return ec.fieldContext_PendingApproval_args(ctx, field)
++	case "taskId":
++		return ec.fieldContext_PendingApproval_taskId(ctx, field)
++	case "subtaskId":
++		return ec.fieldContext_PendingApproval_subtaskId(ctx, field)
++	}
++	return nil, fmt.Errorf("no field named %q was found under type PendingApproval", field.Name)
++}
++
+ func (ec *executionContext) childFields_PromptValidationResult(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+ 	switch field.Name {
+ 	case "result":
+@@ -5756,6 +5844,8 @@ func (ec *executionContext) childFields_Settings(ctx context.Context, field grap
+ 		return ec.fieldContext_Settings_assistantUseAgents(ctx, field)
+ 	case "agentCostLimitUsd":
+ 		return ec.fieldContext_Settings_agentCostLimitUsd(ctx, field)
++	case "agentManualApproval":
++		return ec.fieldContext_Settings_agentManualApproval(ctx, field)
+ 	}
+ 	return nil, fmt.Errorf("no field named %q was found under type Settings", field.Name)
+ }
+@@ -6684,6 +6774,36 @@ func (ec *executionContext) field_Mutation_renameKnowledgeDocument_args(ctx cont
+ 	return args, nil
+ }
+ 
++func (ec *executionContext) field_Mutation_resolveApproval_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
++	var err error
++	args := map[string]any{}
++	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "flowId",
++		func(ctx context.Context, v any) (int64, error) {
++			return ec.unmarshalNID2int64(ctx, v)
++		})
++	if err != nil {
++		return nil, err
++	}
++	args["flowId"] = arg0
++	arg1, err := graphql.ProcessArgField(ctx, rawArgs, "requestId",
++		func(ctx context.Context, v any) (string, error) {
++			return ec.unmarshalNString2string(ctx, v)
++		})
++	if err != nil {
++		return nil, err
++	}
++	args["requestId"] = arg1
++	arg2, err := graphql.ProcessArgField(ctx, rawArgs, "approved",
++		func(ctx context.Context, v any) (bool, error) {
++			return ec.unmarshalNBoolean2bool(ctx, v)
++		})
++	if err != nil {
++		return nil, err
++	}
++	args["approved"] = arg2
++	return args, nil
++}
++
+ func (ec *executionContext) field_Mutation_stopAssistant_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+ 	var err error
+ 	args := map[string]any{}
+@@ -7170,6 +7290,20 @@ func (ec *executionContext) field_Query_messageLogs_args(ctx context.Context, ra
+ 	return args, nil
+ }
+ 
++func (ec *executionContext) field_Query_pendingApprovals_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
++	var err error
++	args := map[string]any{}
++	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "flowId",
++		func(ctx context.Context, v any) (int64, error) {
++			return ec.unmarshalNID2int64(ctx, v)
++		})
++	if err != nil {
++		return nil, err
++	}
++	args["flowId"] = arg0
++	return args, nil
++}
++
+ func (ec *executionContext) field_Query_resources_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+ 	var err error
+ 	args := map[string]any{}
+@@ -13748,6 +13882,50 @@ func (ec *executionContext) fieldContext_Mutation_stopFlow(ctx context.Context,
+ 	return fc, nil
+ }
+ 
++func (ec *executionContext) _Mutation_resolveApproval(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Mutation_resolveApproval(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			fc := graphql.GetFieldContext(ctx)
++			return ec.Resolvers.Mutation().ResolveApproval(ctx, fc.Args["flowId"].(int64), fc.Args["requestId"].(string), fc.Args["approved"].(bool))
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v model.ResultType) graphql.Marshaler {
++			return ec.marshalNResultType2pentagiᚋpkgᚋgraphᚋmodelᚐResultType(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Mutation_resolveApproval(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	fc = &graphql.FieldContext{
++		Object:     "Mutation",
++		Field:      field,
++		IsMethod:   true,
++		IsResolver: true,
++		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return nil, errors.New("field of type ResultType does not have child fields")
++		},
++	}
++	defer func() {
++		if r := recover(); r != nil {
++			err = ec.Recover(ctx, r)
++			ec.Error(ctx, err)
++		}
++	}()
++	ctx = graphql.WithFieldContext(ctx, fc)
++	if fc.Args, err = ec.field_Mutation_resolveApproval_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
++		ec.Error(ctx, err)
++		return fc, err
++	}
++	return fc, nil
++}
++
+ func (ec *executionContext) _Mutation_finishFlow(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+@@ -15156,6 +15334,121 @@ func (ec *executionContext) fieldContext_Mutation_deleteMCPServer(ctx context.Co
+ 	return fc, nil
+ }
+ 
++func (ec *executionContext) _PendingApproval_id(ctx context.Context, field graphql.CollectedField, obj *model.PendingApproval) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_PendingApproval_id(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.ID, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
++			return ec.marshalNString2string(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_PendingApproval_id(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("PendingApproval", field, false, false, errors.New("field of type String does not have child fields"))
++}
++
++func (ec *executionContext) _PendingApproval_tool(ctx context.Context, field graphql.CollectedField, obj *model.PendingApproval) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_PendingApproval_tool(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.Tool, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
++			return ec.marshalNString2string(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_PendingApproval_tool(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("PendingApproval", field, false, false, errors.New("field of type String does not have child fields"))
++}
++
++func (ec *executionContext) _PendingApproval_args(ctx context.Context, field graphql.CollectedField, obj *model.PendingApproval) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_PendingApproval_args(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.Args, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
++			return ec.marshalNString2string(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_PendingApproval_args(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("PendingApproval", field, false, false, errors.New("field of type String does not have child fields"))
++}
++
++func (ec *executionContext) _PendingApproval_taskId(ctx context.Context, field graphql.CollectedField, obj *model.PendingApproval) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_PendingApproval_taskId(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.TaskID, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v *int64) graphql.Marshaler {
++			return ec.marshalOID2ᚖint64(ctx, selections, v)
++		},
++		true,
++		false,
++	)
++}
++func (ec *executionContext) fieldContext_PendingApproval_taskId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("PendingApproval", field, false, false, errors.New("field of type ID does not have child fields"))
++}
++
++func (ec *executionContext) _PendingApproval_subtaskId(ctx context.Context, field graphql.CollectedField, obj *model.PendingApproval) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_PendingApproval_subtaskId(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.SubtaskID, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v *int64) graphql.Marshaler {
++			return ec.marshalOID2ᚖint64(ctx, selections, v)
++		},
++		true,
++		false,
++	)
++}
++func (ec *executionContext) fieldContext_PendingApproval_subtaskId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("PendingApproval", field, false, false, errors.New("field of type ID does not have child fields"))
++}
++
+ func (ec *executionContext) _PromptValidationResult_result(ctx context.Context, field graphql.CollectedField, obj *model.PromptValidationResult) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+@@ -17434,6 +17727,50 @@ func (ec *executionContext) fieldContext_Query_assistantLogs(ctx context.Context
+ 	return fc, nil
+ }
+ 
++func (ec *executionContext) _Query_pendingApprovals(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Query_pendingApprovals(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			fc := graphql.GetFieldContext(ctx)
++			return ec.Resolvers.Query().PendingApprovals(ctx, fc.Args["flowId"].(int64))
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v []*model.PendingApproval) graphql.Marshaler {
++			return ec.marshalNPendingApproval2ᚕᚖpentagiᚋpkgᚋgraphᚋmodelᚐPendingApprovalᚄ(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Query_pendingApprovals(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	fc = &graphql.FieldContext{
++		Object:     "Query",
++		Field:      field,
++		IsMethod:   true,
++		IsResolver: true,
++		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.childFields_PendingApproval(ctx, field)
++		},
++	}
++	defer func() {
++		if r := recover(); r != nil {
++			err = ec.Recover(ctx, r)
++			ec.Error(ctx, err)
++		}
++	}()
++	ctx = graphql.WithFieldContext(ctx, fc)
++	if fc.Args, err = ec.field_Query_pendingApprovals_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
++		ec.Error(ctx, err)
++		return fc, err
++	}
++	return fc, nil
++}
++
+ func (ec *executionContext) _Query_usageStatsTotal(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+@@ -19315,6 +19652,29 @@ func (ec *executionContext) fieldContext_Settings_agentCostLimitUsd(_ context.Co
+ 	return graphql.NewScalarFieldContext("Settings", field, false, false, errors.New("field of type Float does not have child fields"))
+ }
+ 
++func (ec *executionContext) _Settings_agentManualApproval(ctx context.Context, field graphql.CollectedField, obj *model.Settings) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Settings_agentManualApproval(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.AgentManualApproval, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v bool) graphql.Marshaler {
++			return ec.marshalNBoolean2bool(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Settings_agentManualApproval(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("Settings", field, false, false, errors.New("field of type Boolean does not have child fields"))
++}
++
+ func (ec *executionContext) _Subscription_flowCreated(ctx context.Context, field graphql.CollectedField) (ret func(ctx context.Context) graphql.Marshaler) {
+ 	return graphql.ResolveFieldStream(
+ 		ctx,
+@@ -27788,6 +28148,13 @@ func (ec *executionContext) _Mutation(ctx context.Context, sel ast.SelectionSet)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
++		case "resolveApproval":
++			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
++				return ec._Mutation_resolveApproval(ctx, field)
++			})
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
+ 		case "finishFlow":
+ 			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
+ 				return ec._Mutation_finishFlow(ctx, field)
+@@ -28035,6 +28402,65 @@ func (ec *executionContext) _Mutation(ctx context.Context, sel ast.SelectionSet)
+ 	return out
+ }
+ 
++var pendingApprovalImplementors = []string{"PendingApproval"}
++
++func (ec *executionContext) _PendingApproval(ctx context.Context, sel ast.SelectionSet, obj *model.PendingApproval) graphql.Marshaler {
++	fields := graphql.CollectFields(ec.OperationContext, sel, pendingApprovalImplementors)
++
++	out := graphql.NewFieldSet(fields)
++	deferred := make(map[string]*graphql.FieldSet)
++	for i, field := range fields {
++		switch field.Name {
++		case "__typename":
++			out.Values[i] = graphql.MarshalString("PendingApproval")
++		case "id":
++			out.Values[i] = ec._PendingApproval_id(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "tool":
++			out.Values[i] = ec._PendingApproval_tool(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "args":
++			out.Values[i] = ec._PendingApproval_args(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
++		case "taskId":
++			out.Values[i] = ec._PendingApproval_taskId(ctx, field, obj)
++			if out.Values[i] == graphql.RequiredNull {
++				out.Invalids++
++			}
++		case "subtaskId":
++			out.Values[i] = ec._PendingApproval_subtaskId(ctx, field, obj)
++			if out.Values[i] == graphql.RequiredNull {
++				out.Invalids++
++			}
++		default:
++			panic("unknown field " + strconv.Quote(field.Name))
++		}
++	}
++	out.Dispatch(ctx)
++	if out.Invalids > 0 {
++		return graphql.Null
++	}
++
++	atomic.AddInt32(&ec.Deferred, int32(min(len(deferred), math.MaxInt32)))
++
++	for label, dfs := range deferred {
++		ec.ProcessDeferredGroup(graphql.DeferredGroup{
++			Label:    label,
++			Path:     graphql.GetPath(ctx),
++			FieldSet: dfs,
++			Context:  ctx,
++		})
++	}
++
++	return out
++}
++
+ var promptValidationResultImplementors = []string{"PromptValidationResult"}
+ 
+ func (ec *executionContext) _PromptValidationResult(ctx context.Context, sel ast.SelectionSet, obj *model.PromptValidationResult) graphql.Marshaler {
+@@ -28967,6 +29393,28 @@ func (ec *executionContext) _Query(ctx context.Context, sel ast.SelectionSet) gr
+ 					func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
+ 			}
+ 
++			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return rrm(innerCtx) })
++		case "pendingApprovals":
++			field := field
++
++			innerFunc := func(ctx context.Context, fs *graphql.FieldSet) (res graphql.Marshaler) {
++				defer func() {
++					if r := recover(); r != nil {
++						ec.Error(ctx, ec.Recover(ctx, r))
++					}
++				}()
++				res = ec._Query_pendingApprovals(ctx, field)
++				if res == graphql.Null {
++					atomic.AddUint32(&fs.Invalids, 1)
++				}
++				return res
++			}
++
++			rrm := func(ctx context.Context) graphql.Marshaler {
++				return ec.OperationContext.RootResolverMiddleware(ctx,
++					func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
++			}
++
+ 			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return rrm(innerCtx) })
+ 		case "usageStatsTotal":
+ 			field := field
+@@ -29935,6 +30383,11 @@ func (ec *executionContext) _Settings(ctx context.Context, sel ast.SelectionSet,
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
++		case "agentManualApproval":
++			out.Values[i] = ec._Settings_agentManualApproval(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
+ 		default:
+ 			panic("unknown field " + strconv.Quote(field.Name))
+ 		}
+@@ -32471,6 +32924,32 @@ func (ec *executionContext) marshalNModelUsageStats2ᚖpentagiᚋpkgᚋgraphᚋm
+ 	return ec._ModelUsageStats(ctx, sel, v)
+ }
+ 
++func (ec *executionContext) marshalNPendingApproval2ᚕᚖpentagiᚋpkgᚋgraphᚋmodelᚐPendingApprovalᚄ(ctx context.Context, sel ast.SelectionSet, v []*model.PendingApproval) graphql.Marshaler {
++	ret := graphql.MarshalSliceConcurrently(ctx, len(v), 0, false, func(ctx context.Context, i int) graphql.Marshaler {
++		fc := graphql.GetFieldContext(ctx)
++		fc.Result = &v[i]
++		return ec.marshalNPendingApproval2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐPendingApproval(ctx, sel, v[i])
++	})
++
++	for _, e := range ret {
++		if e == graphql.Null {
++			return graphql.Null
++		}
++	}
++
++	return ret
++}
++
++func (ec *executionContext) marshalNPendingApproval2ᚖpentagiᚋpkgᚋgraphᚋmodelᚐPendingApproval(ctx context.Context, sel ast.SelectionSet, v *model.PendingApproval) graphql.Marshaler {
++	if v == nil {
++		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
++			graphql.AddErrorf(ctx, "the requested element is null which the schema does not allow")
++		}
++		return graphql.Null
++	}
++	return ec._PendingApproval(ctx, sel, v)
++}
++
+ func (ec *executionContext) unmarshalNPromptType2pentagiᚋpkgᚋgraphᚋmodelᚐPromptType(ctx context.Context, v any) (model.PromptType, error) {
+ 	var res model.PromptType
+ 	err := res.UnmarshalGQL(v)
+diff --git a/backend/pkg/graph/model/models_gen.go b/backend/pkg/graph/model/models_gen.go
+index 520e977..4dc3e92 100644
+--- a/backend/pkg/graph/model/models_gen.go
++++ b/backend/pkg/graph/model/models_gen.go
+@@ -397,6 +397,14 @@ type ModelUsageStats struct {
+ type Mutation struct {
+ }
+ 
++type PendingApproval struct {
++	ID        string `json:"id"`
++	Tool      string `json:"tool"`
++	Args      string `json:"args"`
++	TaskID    *int64 `json:"taskId,omitempty"`
++	SubtaskID *int64 `json:"subtaskId,omitempty"`
++}
++
+ type PromptValidationResult struct {
+ 	Result    ResultType                 `json:"result"`
+ 	ErrorType *PromptValidationErrorType `json:"errorType,omitempty"`
+@@ -517,13 +525,14 @@ type SearchLog struct {
+ }
+ 
+ type Settings struct {
+-	Debug              bool    `json:"debug"`
+-	AskUser            bool    `json:"askUser"`
+-	Version            string  `json:"version"`
+-	DockerInside       bool    `json:"dockerInside"`
+-	IsDevelopMode      bool    `json:"isDevelopMode"`
+-	AssistantUseAgents bool    `json:"assistantUseAgents"`
+-	AgentCostLimitUsd  float64 `json:"agentCostLimitUsd"`
++	Debug               bool    `json:"debug"`
++	AskUser             bool    `json:"askUser"`
++	Version             string  `json:"version"`
++	DockerInside        bool    `json:"dockerInside"`
++	IsDevelopMode       bool    `json:"isDevelopMode"`
++	AssistantUseAgents  bool    `json:"assistantUseAgents"`
++	AgentCostLimitUsd   float64 `json:"agentCostLimitUsd"`
++	AgentManualApproval bool    `json:"agentManualApproval"`
+ }
+ 
+ type Subscription struct {
+diff --git a/backend/pkg/graph/schema.graphqls b/backend/pkg/graph/schema.graphqls
+index c4310d3..e13b7ed 100644
+--- a/backend/pkg/graph/schema.graphqls
++++ b/backend/pkg/graph/schema.graphqls
+@@ -203,6 +203,7 @@ type Settings {
+   isDevelopMode: Boolean!
+   assistantUseAgents: Boolean!
+   agentCostLimitUsd: Float!
++  agentManualApproval: Boolean!
+ }
+ 
+ enum UpdateState {
+@@ -290,6 +291,14 @@ type Flow {
+   updatedAt: Time!
+ }
+ 
++type PendingApproval {
++  id: String!
++  tool: String!
++  args: String!
++  taskId: ID
++  subtaskId: ID
++}
++
+ type Task {
+   id: ID!
+   title: String!
+@@ -1074,6 +1083,9 @@ type Query {
+   toolCallLogs(flowId: ID!): [ToolCallLog!]
+   assistantLogs(flowId: ID!, assistantId: ID!): [AssistantLog!]
+ 
++  # Manual approval (HITL): external-boundary tool calls awaiting an operator
++  pendingApprovals(flowId: ID!): [PendingApproval!]!
++
+   # Usage statistics and analytics
+   usageStatsTotal: UsageStats!
+   usageStatsByPeriod(period: UsageStatsPeriod!, timezone: String): [DailyUsageStats!]!
+@@ -1128,6 +1140,7 @@ type Mutation {
+   createFlow(modelProvider: String!, input: String!, resourceIds: [ID!]): Flow!
+   putUserInput(flowId: ID!, input: String!, modelProvider: String, resourceIds: [ID!]): ResultType!
+   stopFlow(flowId: ID!): ResultType!
++  resolveApproval(flowId: ID!, requestId: String!, approved: Boolean!): ResultType!
+   finishFlow(flowId: ID!): ResultType!
+   deleteFlow(flowId: ID!): ResultType!
+   renameFlow(flowId: ID!, title: String!): ResultType!
+diff --git a/backend/pkg/graph/schema.resolvers.go b/backend/pkg/graph/schema.resolvers.go
+index 4b27b19..5f87e98 100644
+--- a/backend/pkg/graph/schema.resolvers.go
++++ b/backend/pkg/graph/schema.resolvers.go
+@@ -11,6 +11,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"pentagi/pkg/approval"
+ 	"pentagi/pkg/controller"
+ 	"pentagi/pkg/database"
+ 	"pentagi/pkg/database/converter"
+@@ -164,6 +165,24 @@ func (r *mutationResolver) StopFlow(ctx context.Context, flowID int64) (model.Re
+ 	return model.ResultTypeSuccess, nil
+ }
+ 
++// ResolveApproval is the resolver for the resolveApproval field.
++func (r *mutationResolver) ResolveApproval(ctx context.Context, flowID int64, requestID string, approved bool) (model.ResultType, error) {
++	if _, err := validatePermissionWithFlowID(ctx, "flows.edit", flowID, r.DB); err != nil {
++		return model.ResultTypeError, err
++	}
++
++	decision := approval.Denied
++	if approved {
++		decision = approval.Approved
++	}
++
++	if err := approval.Default().Resolve(flowID, requestID, decision); err != nil {
++		return model.ResultTypeError, err
++	}
++
++	return model.ResultTypeSuccess, nil
++}
++
+ // FinishFlow is the resolver for the finishFlow field.
+ func (r *mutationResolver) FinishFlow(ctx context.Context, flowID int64) (model.ResultType, error) {
+ 	uid, err := validatePermissionWithFlowID(ctx, "flows.edit", flowID, r.DB)
+@@ -1694,6 +1713,27 @@ func (r *queryResolver) AssistantLogs(ctx context.Context, flowID int64, assista
+ 	return converter.ConvertAssistantLogs(logs), nil
+ }
+ 
++// PendingApprovals is the resolver for the pendingApprovals field.
++func (r *queryResolver) PendingApprovals(ctx context.Context, flowID int64) ([]*model.PendingApproval, error) {
++	if _, err := validatePermissionWithFlowID(ctx, "flows.view", flowID, r.DB); err != nil {
++		return nil, err
++	}
++
++	requests := approval.Default().List(flowID)
++	out := make([]*model.PendingApproval, 0, len(requests))
++	for _, req := range requests {
++		out = append(out, &model.PendingApproval{
++			ID:        req.ID,
++			Tool:      req.Tool,
++			Args:      req.Args,
++			TaskID:    req.TaskID,
++			SubtaskID: req.SubtaskID,
++		})
++	}
++
++	return out, nil
++}
++
+ // UsageStatsTotal is the resolver for the usageStatsTotal field.
+ func (r *queryResolver) UsageStatsTotal(ctx context.Context) (*model.UsageStats, error) {
+ 	uid, _, err := validatePermission(ctx, "usage.view")
+@@ -2144,13 +2184,14 @@ func (r *queryResolver) Settings(ctx context.Context) (*model.Settings, error) {
+ 	}
+ 
+ 	settings := &model.Settings{
+-		Debug:              r.Config.Debug,
+-		AskUser:            r.Config.AskUser,
+-		Version:            version.GetBinaryVersion(),
+-		DockerInside:       r.Config.DockerInside,
+-		IsDevelopMode:      version.IsDevelopMode(),
+-		AssistantUseAgents: r.Config.AssistantUseAgents,
+-		AgentCostLimitUsd:  r.Config.AgentCostLimitUSD,
++		Debug:               r.Config.Debug,
++		AskUser:             r.Config.AskUser,
++		Version:             version.GetBinaryVersion(),
++		DockerInside:        r.Config.DockerInside,
++		IsDevelopMode:       version.IsDevelopMode(),
++		AssistantUseAgents:  r.Config.AssistantUseAgents,
++		AgentCostLimitUsd:   r.Config.AgentCostLimitUSD,
++		AgentManualApproval: r.Config.AgentManualApproval,
+ 	}
+ 
+ 	return settings, nil
+diff --git a/backend/pkg/tools/executor.go b/backend/pkg/tools/executor.go
+index 9e30df5..ec24d70 100644
+--- a/backend/pkg/tools/executor.go
++++ b/backend/pkg/tools/executor.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"maps"
+ 	"slices"
+@@ -12,6 +13,7 @@ import (
+ 	"time"
+ 	"unicode/utf8"
+ 
++	"pentagi/pkg/approval"
+ 	"pentagi/pkg/cast"
+ 	"pentagi/pkg/database"
+ 	"pentagi/pkg/guardrails"
+@@ -313,6 +315,24 @@ func (ce *customExecutor) Execute(
+ 		}
+ 	}
+ 
++	// Manual approval (HITL): when AGENT_MANUAL_APPROVAL is on, an external-
++	// boundary tool call pauses here until an operator approves it in the flow
++	// UI. Blocking on the flow context means a Stop unblocks the call cleanly.
++	if broker := approval.Default(); broker.Enabled() && external {
++		if err := broker.Request(ctx, ce.flowID, approval.Request{
++			ID:        id,
++			Tool:      name,
++			Args:      string(args),
++			TaskID:    ce.taskID,
++			SubtaskID: ce.subtaskID,
++		}); err != nil {
++			if errors.Is(err, approval.ErrStopped) {
++				return "", fmt.Errorf("tool call %s was not approved: %w", name, err)
++			}
++			return fmt.Sprintf("tool call '%s' was denied by the operator", name), nil
++		}
++	}
++
+ 	var obsWrapper observationWrapper
+ 
+ 	switch toolType {
+diff --git a/backend/pkg/tools/tools.go b/backend/pkg/tools/tools.go
+index 4fcbc10..c2af98b 100644
+--- a/backend/pkg/tools/tools.go
++++ b/backend/pkg/tools/tools.go
+@@ -17,6 +17,7 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"pentagi/pkg/approval"
+ 	"pentagi/pkg/config"
+ 	"pentagi/pkg/database"
+ 	"pentagi/pkg/database/knowledge/limits"
+@@ -415,6 +416,9 @@ func NewFlowToolsExecutor(
+ 		Block:   cfg.GuardrailsBlock(),
+ 		Secrets: cfg.GetSecretPatterns(),
+ 	})
++	// Build the process-global manual-approval broker once (same startup-fixed
++	// contract as the guardrail). Off by default.
++	approval.Init(cfg.AgentManualApproval)
+ 
+ 	return &flowToolsExecutor{
+ 		db:          db,
+diff --git a/frontend/e2e/mocks/cassettes/base.ts b/frontend/e2e/mocks/cassettes/base.ts
+index baf1277..dd918bb 100644
+--- a/frontend/e2e/mocks/cassettes/base.ts
++++ b/frontend/e2e/mocks/cassettes/base.ts
+@@ -40,6 +40,7 @@ const versionInfo: ResultOf<typeof VersionInfoDocument> = {
+ const settings: ResultOf<typeof SettingsDocument> = {
+     settings: entity('Settings', {
+         agentCostLimitUsd: 0,
++        agentManualApproval: false,
+         askUser: false,
+         assistantUseAgents: false,
+         debug: false,
+diff --git a/frontend/graphql-schema.graphql b/frontend/graphql-schema.graphql
+index 4fb8953..fb63f06 100644
+--- a/frontend/graphql-schema.graphql
++++ b/frontend/graphql-schema.graphql
+@@ -8,6 +8,7 @@ fragment settingsFragment on Settings {
+     isDevelopMode
+     assistantUseAgents
+     agentCostLimitUsd
++    agentManualApproval
+ }
+ 
+ fragment versionInfoFragment on VersionInfo {
+@@ -1123,6 +1124,18 @@ mutation finishFlow($flowId: ID!) {
+ mutation stopFlow($flowId: ID!) {
+     stopFlow(flowId: $flowId)
+ }
++mutation resolveApproval($flowId: ID!, $requestId: String!, $approved: Boolean!) {
++    resolveApproval(flowId: $flowId, requestId: $requestId, approved: $approved)
++}
++query pendingApprovals($flowId: ID!) {
++    pendingApprovals(flowId: $flowId) {
++        id
++        tool
++        args
++        taskId
++        subtaskId
++    }
++}
+ 
+ mutation renameFlow($flowId: ID!, $title: String!) {
+     renameFlow(flowId: $flowId, title: $title)
+diff --git a/frontend/src/features/flows/flow-scroll-to-latest.test.tsx b/frontend/src/features/flows/flow-scroll-to-latest.test.tsx
+index 041aabe..5338bd7 100644
+--- a/frontend/src/features/flows/flow-scroll-to-latest.test.tsx
++++ b/frontend/src/features/flows/flow-scroll-to-latest.test.tsx
+@@ -29,6 +29,7 @@ vi.mock('./vector-stores/flow-vector-store', () => ({ default: () => <div /> }))
+ vi.mock('./tasks/flow-task', () => ({ default: () => <div /> }));
+ vi.mock('./screenshots/flow-screenshot', () => ({ default: () => <div /> }));
+ vi.mock('./messages/flow-message', () => ({ default: () => <div /> }));
++vi.mock('./messages/flow-approval-card', () => ({ default: () => <div /> }));
+ 
+ const { default: FlowAgents } = await import('./agents/flow-agents');
+ const { default: FlowScreenshots } = await import('./screenshots/flow-screenshots');
+diff --git a/frontend/src/features/flows/messages/flow-approval-card.tsx b/frontend/src/features/flows/messages/flow-approval-card.tsx
+new file mode 100644
+index 0000000..3b300fa
+--- /dev/null
++++ b/frontend/src/features/flows/messages/flow-approval-card.tsx
+@@ -0,0 +1,92 @@
++import { useMutation, useQuery } from '@apollo/client/react';
++import { Check, ShieldQuestion, X } from 'lucide-react';
++import { useCallback } from 'react';
++import { toast } from 'sonner';
++
++import { Button } from '@/components/ui/button';
++import { PendingApprovalsDocument, ResolveApprovalDocument } from '@/graphql/types';
++import { Log } from '@/lib/log';
++
++const POLL_MS = 2000;
++
++/**
++ * Manual-approval (HITL) card shown in the automation message stream while an
++ * external-boundary tool call is waiting for an operator decision. Polls the
++ * pending approvals for the flow and offers Approve / Deny per request.
++ *
++ * Renders nothing when manual approval is off (the query returns an empty list)
++ * or when no call is pending, so an automatic run is unchanged.
++ */
++export function FlowApprovalCard({ flowId }: { flowId: string }) {
++    const { data } = useQuery(PendingApprovalsDocument, {
++        fetchPolicy: 'cache-first',
++        pollInterval: POLL_MS,
++        variables: { flowId },
++    });
++
++    const [resolveApproval] = useMutation(ResolveApprovalDocument);
++
++    const decide = useCallback(
++        async (requestId: string, approved: boolean) => {
++            try {
++                await resolveApproval({ variables: { approved, flowId, requestId } });
++            } catch (error) {
++                const description = error instanceof Error ? error.message : 'Failed to resolve approval';
++                toast.error('Failed to resolve approval', { description });
++                Log.error('Error resolving approval:', error);
++            }
++        },
++        [flowId, resolveApproval],
++    );
++
++    const pending = data?.pendingApprovals ?? [];
++
++    if (pending.length === 0) {
++        return null;
++    }
++
++    return (
++        <div className="flex flex-col gap-2">
++            {pending.map((approval) => (
++                <div
++                    className="flex max-w-[90%] flex-col gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 shadow-sm"
++                    key={approval.id}
++                >
++                    <div className="flex items-center gap-2 text-sm font-medium">
++                        <ShieldQuestion className="size-4 shrink-0 text-amber-600" />
++                        <span>Approval needed</span>
++                    </div>
++                    <div className="text-muted-foreground text-xs">
++                        The agent wants to run <span className="font-mono">{approval.tool}</span>
++                    </div>
++                    {approval.args && (
++                        <pre className="bg-muted/50 max-h-32 overflow-auto rounded p-2 font-mono text-xs wrap-break-word whitespace-pre-wrap">
++                            {approval.args}
++                        </pre>
++                    )}
++                    <div className="flex gap-2">
++                        <Button
++                            onClick={() => decide(approval.id, true)}
++                            size="sm"
++                            type="button"
++                        >
++                            <Check />
++                            Approve
++                        </Button>
++                        <Button
++                            onClick={() => decide(approval.id, false)}
++                            size="sm"
++                            type="button"
++                            variant="outline"
++                        >
++                            <X />
++                            Deny
++                        </Button>
++                    </div>
++                </div>
++            ))}
++        </div>
++    );
++}
++
++export default FlowApprovalCard;
+diff --git a/frontend/src/features/flows/messages/flow-automation-messages.tsx b/frontend/src/features/flows/messages/flow-automation-messages.tsx
+index d726916..b40ed2b 100644
+--- a/frontend/src/features/flows/messages/flow-automation-messages.tsx
++++ b/frontend/src/features/flows/messages/flow-automation-messages.tsx
+@@ -16,6 +16,7 @@ import { useFlow } from '@/providers/flow-provider';
+ 
+ import { FlowForm, type FlowFormValues } from '../flow-form';
+ import FlowTasksDropdown from '../flow-tasks-dropdown';
++import FlowApprovalCard from './flow-approval-card';
+ import { isGuardrailLog } from './flow-guardrail';
+ import FlowMessage from './flow-message';
+ 
+@@ -287,6 +288,7 @@ function FlowAutomationMessages({ className }: FlowAutomationMessagesProps) {
+                                 searchValue={debouncedSearchValue}
+                             />
+                         ))}
++                        {flowId && <FlowApprovalCard flowId={flowId} />}
+                         <div ref={endRef} />
+                     </div>
+ 
+diff --git a/frontend/src/features/flows/messages/flow-guardrail.ts b/frontend/src/features/flows/messages/flow-guardrail.ts
+index b2681b0..a3b40ca 100644
+--- a/frontend/src/features/flows/messages/flow-guardrail.ts
++++ b/frontend/src/features/flows/messages/flow-guardrail.ts
+@@ -14,7 +14,7 @@ export interface GuardrailTrip {
+ }
+ 
+ export function isGuardrailLog(log: Pick<MessageLogFragmentFragment, 'message'>): boolean {
+-    return log.message.startsWith(GUARDRAIL_LOG_MARKER);
++    return typeof log.message === 'string' && log.message.startsWith(GUARDRAIL_LOG_MARKER);
+ }
+ 
+ export function parseGuardrailLog(message: string): GuardrailTrip | null {
+diff --git a/frontend/src/graphql/types.ts b/frontend/src/graphql/types.ts
+index 4f4bbaf..9276107 100644
+--- a/frontend/src/graphql/types.ts
++++ b/frontend/src/graphql/types.ts
+@@ -346,6 +346,7 @@ export type SettingsFragmentFragment = {
+     isDevelopMode: boolean;
+     assistantUseAgents: boolean;
+     agentCostLimitUsd: number;
++    agentManualApproval: boolean;
+ };
+ 
+ export type VersionInfoFragmentFragment = {
+@@ -1139,6 +1140,28 @@ export type StopFlowMutationVariables = Exact<{
+ 
+ export type StopFlowMutation = { stopFlow: ResultType };
+ 
++export type ResolveApprovalMutationVariables = Exact<{
++    flowId: string | number;
++    requestId: string;
++    approved: boolean;
++}>;
++
++export type ResolveApprovalMutation = { resolveApproval: ResultType };
++
++export type PendingApprovalsQueryVariables = Exact<{
++    flowId: string | number;
++}>;
++
++export type PendingApprovalsQuery = {
++    pendingApprovals: Array<{
++        id: string;
++        tool: string;
++        args: string;
++        taskId: string | null;
++        subtaskId: string | null;
++    }>;
++};
++
+ export type RenameFlowMutationVariables = Exact<{
+     flowId: string | number;
+     title: string;
+@@ -1527,6 +1550,7 @@ export const SettingsFragmentFragmentDoc = {
+                     { kind: 'Field', name: { kind: 'Name', value: 'isDevelopMode' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'assistantUseAgents' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'agentCostLimitUsd' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'agentManualApproval' } },
+                 ],
+             },
+         },
+@@ -3758,6 +3782,7 @@ export const SettingsDocument = {
+                     { kind: 'Field', name: { kind: 'Name', value: 'isDevelopMode' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'assistantUseAgents' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'agentCostLimitUsd' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'agentManualApproval' } },
+                 ],
+             },
+         },
+@@ -8332,6 +8357,105 @@ export const StopFlowDocument = {
+         },
+     ],
+ } as unknown as DocumentNode<StopFlowMutation, StopFlowMutationVariables>;
++export const ResolveApprovalDocument = {
++    kind: 'Document',
++    definitions: [
++        {
++            kind: 'OperationDefinition',
++            operation: 'mutation',
++            name: { kind: 'Name', value: 'resolveApproval' },
++            variableDefinitions: [
++                {
++                    kind: 'VariableDefinition',
++                    variable: { kind: 'Variable', name: { kind: 'Name', value: 'flowId' } },
++                    type: { kind: 'NonNullType', type: { kind: 'NamedType', name: { kind: 'Name', value: 'ID' } } },
++                },
++                {
++                    kind: 'VariableDefinition',
++                    variable: { kind: 'Variable', name: { kind: 'Name', value: 'requestId' } },
++                    type: { kind: 'NonNullType', type: { kind: 'NamedType', name: { kind: 'Name', value: 'String' } } },
++                },
++                {
++                    kind: 'VariableDefinition',
++                    variable: { kind: 'Variable', name: { kind: 'Name', value: 'approved' } },
++                    type: {
++                        kind: 'NonNullType',
++                        type: { kind: 'NamedType', name: { kind: 'Name', value: 'Boolean' } },
++                    },
++                },
++            ],
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'resolveApproval' },
++                        arguments: [
++                            {
++                                kind: 'Argument',
++                                name: { kind: 'Name', value: 'flowId' },
++                                value: { kind: 'Variable', name: { kind: 'Name', value: 'flowId' } },
++                            },
++                            {
++                                kind: 'Argument',
++                                name: { kind: 'Name', value: 'requestId' },
++                                value: { kind: 'Variable', name: { kind: 'Name', value: 'requestId' } },
++                            },
++                            {
++                                kind: 'Argument',
++                                name: { kind: 'Name', value: 'approved' },
++                                value: { kind: 'Variable', name: { kind: 'Name', value: 'approved' } },
++                            },
++                        ],
++                    },
++                ],
++            },
++        },
++    ],
++} as unknown as DocumentNode<ResolveApprovalMutation, ResolveApprovalMutationVariables>;
++export const PendingApprovalsDocument = {
++    kind: 'Document',
++    definitions: [
++        {
++            kind: 'OperationDefinition',
++            operation: 'query',
++            name: { kind: 'Name', value: 'pendingApprovals' },
++            variableDefinitions: [
++                {
++                    kind: 'VariableDefinition',
++                    variable: { kind: 'Variable', name: { kind: 'Name', value: 'flowId' } },
++                    type: { kind: 'NonNullType', type: { kind: 'NamedType', name: { kind: 'Name', value: 'ID' } } },
++                },
++            ],
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'pendingApprovals' },
++                        arguments: [
++                            {
++                                kind: 'Argument',
++                                name: { kind: 'Name', value: 'flowId' },
++                                value: { kind: 'Variable', name: { kind: 'Name', value: 'flowId' } },
++                            },
++                        ],
++                        selectionSet: {
++                            kind: 'SelectionSet',
++                            selections: [
++                                { kind: 'Field', name: { kind: 'Name', value: 'id' } },
++                                { kind: 'Field', name: { kind: 'Name', value: 'tool' } },
++                                { kind: 'Field', name: { kind: 'Name', value: 'args' } },
++                                { kind: 'Field', name: { kind: 'Name', value: 'taskId' } },
++                                { kind: 'Field', name: { kind: 'Name', value: 'subtaskId' } },
++                            ],
++                        },
++                    },
++                ],
++            },
++        },
++    ],
++} as unknown as DocumentNode<PendingApprovalsQuery, PendingApprovalsQueryVariables>;
+ export const RenameFlowDocument = {
+     kind: 'Document',
+     definitions: [
+diff --git a/frontend/src/pages/flows/flow.tsx b/frontend/src/pages/flows/flow.tsx
+index 61c70bb..41cbe2b 100644
+--- a/frontend/src/pages/flows/flow.tsx
++++ b/frontend/src/pages/flows/flow.tsx
+@@ -61,6 +61,7 @@ import { useFavorites } from '@/providers/favorites-provider';
+ import { useFlow } from '@/providers/flow-provider';
+ import { type Flow as FlowItem, useFlows } from '@/providers/flows-provider';
+ import { useProviders } from '@/providers/providers-provider';
++import { useSystemSettings } from '@/providers/system-settings-provider';
+ 
+ const renderFlowItem = (item: FlowItem, isCurrent: boolean): ReactNode => (
+     <>
+@@ -98,6 +99,8 @@ function Flow() {
+ 
+     const flow = flowData?.flow;
+     const { providers } = useProviders();
++    const { settings } = useSystemSettings();
++    const isManualApproval = settings?.agentManualApproval ?? false;
+     const isOwnFlow = useIsOwnFlow();
+     const isProviderGone = !!flow && isOwnFlow(flow) && isProviderMissing(flow.provider, providers);
+     const actualFlowTitle = flow?.title ?? '';
+@@ -291,6 +294,21 @@ function Flow() {
+                     </Breadcrumb>
+                 </AppHeaderContent>
+                 <AppHeaderActions>
++                    {isManualApproval && (
++                        <Tooltip>
++                            <TooltipTrigger asChild>
++                                <Badge
++                                    className="shrink-0 border-amber-500/40 bg-amber-500/10 text-amber-600"
++                                    variant="outline"
++                                >
++                                    Manual approval
++                                </Badge>
++                            </TooltipTrigger>
++                            <TooltipContent>
++                                External tool calls pause for operator approval (AGENT_MANUAL_APPROVAL)
++                            </TooltipContent>
++                        </Tooltip>
++                    )}
+                     {!!(flowData?.tasks ?? [])?.length && <FlowReportDropdown />}
+                     {!isMobile && (
+                         <DetailNavigationToolbar<FlowItem>

@@ -3,6 +3,33 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.15.0] - 2026-12-29
+### Added
+- **Manual approval (HITL) for external tool calls** — the Automatic/Manual
+  autonomy toggle (core/patches/0020-manual-approval-hitl.patch). New
+  `AGENT_MANUAL_APPROVAL` env flag (bool, default off): when on, an
+  external-boundary tool call (MCP, web/search — the same boundary the guardrails
+  screen) pauses before it runs and waits for an operator to approve it from the
+  flow UI. Off keeps an automatic run byte-identical to today.
+  - Backend: new `pkg/approval` broker (process-global, like `guardrails.Default()`)
+    — `Request` blocks on a decision channel, `Resolve` delivers the operator's
+    answer, `CancelFlow` unblocks on Stop. Wired into the executor at the same
+    checkpoint as the guardrail (before `wrapHandler`); a denied call returns a
+    "denied by the operator" notice to the agent, a stopped flow returns
+    `ErrStopped`. `StopFlow` cancels pending approvals so a Stop never wedges.
+  - GraphQL: `pendingApprovals(flowId)` query + `resolveApproval(flowId, requestId,
+    approved)` mutation, `PendingApproval` type, and `agentManualApproval` on the
+    existing `Settings` type (read by the UI via `useSystemSettings()`). gqlgen +
+    frontend codegen regenerated; e2e cassette updated with the new required field.
+  - Frontend: `FlowApprovalCard` in the automation message stream (polls pending
+    approvals, Approve/Deny per request) + a "Manual approval" badge in the flow
+    header when the flag is on. Also made `isGuardrailLog` null-safe (a pre-existing
+    0007 test-fixture crash on a log without `message`).
+  - No DB migration (goose stays at pin 20260722). Verified: `go build ./...`,
+    `pkg/approval` tests (7) + `pkg/controller` pass; frontend typecheck, lint,
+    prettier clean, 75 flow tests pass; built + deployed `ronin:internal`; live
+    bundle + binary carry `pendingApprovals`; container healthy.
+
 ## [0.14.1] - 2026-12-29
 ### Fixed
 - The generation status clock no longer shows a multi-day elapsed time. It
