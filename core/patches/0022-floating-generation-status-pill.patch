@@ -1,0 +1,21 @@
+diff --git a/frontend/src/features/flows/messages/flow-assistant-messages.tsx b/frontend/src/features/flows/messages/flow-assistant-messages.tsx
+index c137ca1..22f177e 100644
+--- a/frontend/src/features/flows/messages/flow-assistant-messages.tsx
++++ b/frontend/src/features/flows/messages/flow-assistant-messages.tsx
+@@ -567,11 +567,15 @@ function FlowAssistantMessages({ className }: FlowAssistantMessagesProps) {
+                                     searchValue={debouncedSearchValue}
+                                 />
+                             ))}
++                            <div ref={endRef} />
++                        </div>
++
++                        <div className="pointer-events-none absolute inset-x-0 bottom-4 z-10 flex justify-center px-4">
+                             <FlowGenerationStatus
++                                className="pointer-events-auto shadow-md"
+                                 isActive={isFormLoading}
+                                 logs={selectedAssistantLogs}
+                             />
+-                            <div ref={endRef} />
+                         </div>
+ 
+                         {!isScrolledToBottom && (

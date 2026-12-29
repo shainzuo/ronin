@@ -3,6 +3,19 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.16.1] - 2026-12-29
+### Fixed
+- The generation status pill now **floats** at the bottom of the assistant
+  transcript instead of scrolling away with the message list
+  (core/patches/0022-floating-generation-status-pill.patch). Moved it out of the
+  scrolling container into a `pointer-events-none absolute inset-x-0 bottom-4`
+  wrapper (centred, `pointer-events-auto` on the pill itself, `shadow-md`), so it
+  stays visible while you scroll the assistant page. Renders nothing when idle
+  (the component returns null). Frontend-only, one file
+  (`flow-assistant-messages.tsx`). Verified: typecheck, lint, prettier clean; 239
+  tests pass; built + deployed `ronin:internal`; live bundle carries the floating
+  wrapper; container healthy.
+
 ## [0.16.0] - 2026-12-29
 ### Added
 - **Settings toggle for manual approval (HITL)** — a per-user switch in Settings →
