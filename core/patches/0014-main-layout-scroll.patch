@@ -1,0 +1,22 @@
+diff --git a/frontend/src/components/layouts/main/main-layout.tsx b/frontend/src/components/layouts/main/main-layout.tsx
+index f8d1c41..670ea6f 100644
+--- a/frontend/src/components/layouts/main/main-layout.tsx
++++ b/frontend/src/components/layouts/main/main-layout.tsx
+@@ -8,7 +8,16 @@ function MainLayout() {
+         <SidebarProvider>
+             <MainSidebar />
+             <SidebarInset>
+-                <Outlet />
++                {/* Same fix as settings-layout: the column below app-layout's one
++                    overflow-hidden box is min-height only, so a page taller than the
++                    viewport (e.g. the dashboard or a long list) would clip with no
++                    way to scroll. Bound this region to the shell height and let it
++                    scroll. Self-managing pages (flow, template, resources, knowledge)
++                    already size themselves to exactly this height, so for them the
++                    container never overflows and this wrapper is inert. */}
++                <div className="h-[var(--app-shell-h,100svh)] overflow-y-auto">
++                    <Outlet />
++                </div>
+             </SidebarInset>
+         </SidebarProvider>
+     );

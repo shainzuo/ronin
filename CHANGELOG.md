@@ -3,6 +3,22 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.11.3] - 2026-12-29
+### Fixed
+- Main-area pages could not scroll (same class of bug as 0012, reported on the
+  dashboard): the dashboard, the flows/templates/knowledges list pages and the
+  new-flow form had no bounded scroll container, so content taller than the
+  viewport clipped with no way to reach it (core/patches/0014-main-layout-scroll.patch).
+  A frontend audit of every route page classified them as either broken
+  (the above) or already self-managing their own scroll (flow, template,
+  resources, knowledge detail, flow-report — each sized to exactly the shell
+  height with inner `overflow`). **Fix:** one bounded scroll container on
+  `main-layout.tsx`'s Outlet (`h-[var(--app-shell-h,100svh)] overflow-y-auto`),
+  mirroring the 0012 settings-layout fix. It is inert for the self-managing pages
+  (they fit the height exactly, so it never overflows) and gives the broken pages
+  a scroll region; sticky `AppHeader`s pin to the top of it. Frontend-only, no
+  migration. Pages outside the app shell (login, oauth-result) are unaffected.
+
 ## [0.11.2] - 2026-12-29
 ### Fixed
 - Main-area pages sat ~1.75rem under the usage status bar: flow, new-flow,
