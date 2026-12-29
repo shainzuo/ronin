@@ -3,6 +3,28 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.16.0] - 2026-12-29
+### Added
+- **Settings toggle for manual approval (HITL)** — a per-user switch in Settings →
+  Account to turn manual approval on/off without touching the env
+  (core/patches/0021-manual-approval-settings-toggle.patch). The flag is persisted
+  in the user's existing preferences blob (`user_preferences.manualApproval`, no
+  migration — goose stays at pin 20260722) and pushed to other tabs via the
+  existing `settingsUserUpdated` subscription.
+  - Backend: `approval.Broker.EnabledFor(userID)` — global `AGENT_MANUAL_APPROVAL`
+    OR the user's own toggle; the executor passes the flow's userID. New
+    `SetManualApproval` sqlc query (hand-written generated code — sqlc not
+    installed), `setManualApproval(manualApproval)` mutation, `manualApproval` on
+    the `UserPreferences` type. gqlgen + frontend codegen regenerated; e2e cassette
+    updated.
+  - Frontend: `useManualApproval` hook (reads `settingsUser`, subscribes to
+    updates, calls the mutation) + a "Manual approval" Switch card on the Settings
+    → Account page.
+  - Verified: `go build ./...`, `pkg/approval` (10 tests) + `pkg/controller` pass;
+    frontend typecheck, lint, prettier clean, 239 tests pass; built + deployed
+    `ronin:internal`; live bundle + binary carry `setManualApproval`; container
+    healthy.
+
 ## [0.15.0] - 2026-12-29
 ### Added
 - **Manual approval (HITL) for external tool calls** — the Automatic/Manual

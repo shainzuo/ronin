@@ -1,0 +1,903 @@
+diff --git a/backend/pkg/approval/approval.go b/backend/pkg/approval/approval.go
+index 2b12276..7ca21e2 100644
+--- a/backend/pkg/approval/approval.go
++++ b/backend/pkg/approval/approval.go
+@@ -62,7 +62,12 @@ type pending struct {
+ // Broker tracks pending approvals per flow. A nil *Broker is a safe no-op, so
+ // callers need not branch.
+ type Broker struct {
++	// enabled is the global env default (AGENT_MANUAL_APPROVAL).
+ 	enabled bool
++	// userEnabled is an optional per-user override lookup (a user's Settings
++	// toggle). When set, a user with the toggle on gets manual approval even if
++	// the global default is off; a user with it off falls back to the global.
++	userEnabled func(userID int64) bool
+ 
+ 	mu      sync.Mutex
+ 	pending map[int64]map[string]*pending // flowID -> requestID -> pending
+@@ -75,9 +80,9 @@ var (
+ 
+ // Init builds the process-global broker once. Configuration is fixed at startup,
+ // so the first caller's params are representative (the same contract guardrails
+-// and the shared anonymizer replacer rely on).
+-func Init(enabled bool) {
+-	once.Do(func() { global = newBroker(enabled) })
++// and the shared anonymizer replacer rely on). userEnabled may be nil.
++func Init(enabled bool, userEnabled func(userID int64) bool) {
++	once.Do(func() { global = newBroker(enabled, userEnabled) })
+ }
+ 
+ // Default returns the process-global broker, or nil if Init was never called.
+@@ -86,18 +91,34 @@ func Default() *Broker {
+ 	return global
+ }
+ 
+-func newBroker(enabled bool) *Broker {
++func newBroker(enabled bool, userEnabled func(userID int64) bool) *Broker {
+ 	return &Broker{
+-		enabled: enabled,
+-		pending: make(map[int64]map[string]*pending),
++		enabled:     enabled,
++		userEnabled: userEnabled,
++		pending:     make(map[int64]map[string]*pending),
+ 	}
+ }
+ 
+-// Enabled reports whether manual approval is active. Safe on a nil receiver.
++// Enabled reports whether manual approval is active globally. Safe on a nil
++// receiver.
+ func (b *Broker) Enabled() bool {
+ 	return b != nil && b.enabled
+ }
+ 
++// EnabledFor reports whether manual approval is active for a specific user: the
++// global flag OR the user's own Settings toggle. Safe on a nil receiver.
++func (b *Broker) EnabledFor(userID int64) bool {
++	if b == nil {
++		return false
++	}
++
++	if b.enabled {
++		return true
++	}
++
++	return b.userEnabled != nil && b.userEnabled(userID)
++}
++
+ // Request registers a pending approval for the flow and blocks until the operator
+ // answers, the flow's context is cancelled, or the broker is torn down. It returns
+ // nil when the operator approved, ErrDenied when declined, and ErrStopped when the
+@@ -105,8 +126,8 @@ func (b *Broker) Enabled() bool {
+ //
+ // The caller must pass a context that is cancelled when the flow stops; that is
+ // what unblocks a waiting call on Stop.
+-func (b *Broker) Request(ctx context.Context, flowID int64, req Request) error {
+-	if !b.Enabled() {
++func (b *Broker) Request(ctx context.Context, flowID, userID int64, req Request) error {
++	if !b.EnabledFor(userID) {
+ 		return nil
+ 	}
+ 
+@@ -204,4 +225,4 @@ func (b *Broker) remove(flowID int64, requestID string) {
+ 			delete(b.pending, flowID)
+ 		}
+ 	}
+-}
+\ No newline at end of file
++}
+diff --git a/backend/pkg/approval/approval_test.go b/backend/pkg/approval/approval_test.go
+index b40e63f..198d621 100644
+--- a/backend/pkg/approval/approval_test.go
++++ b/backend/pkg/approval/approval_test.go
+@@ -8,13 +8,13 @@ import (
+ )
+ 
+ func TestDisabledBrokerIsNoop(t *testing.T) {
+-	b := newBroker(false)
++	b := newBroker(false, nil)
+ 
+ 	if b.Enabled() {
+ 		t.Fatal("disabled broker reports Enabled")
+ 	}
+ 
+-	if err := b.Request(context.Background(), 1, Request{ID: "x"}); err != nil {
++	if err := b.Request(context.Background(), 1, 0, Request{ID: "x"}); err != nil {
+ 		t.Fatalf("disabled Request returned %v, want nil", err)
+ 	}
+ 
+@@ -34,18 +34,18 @@ func TestNilBrokerIsNoop(t *testing.T) {
+ 		t.Fatal("nil broker reports Enabled")
+ 	}
+ 
+-	if err := b.Request(context.Background(), 1, Request{ID: "x"}); err != nil {
++	if err := b.Request(context.Background(), 1, 0, Request{ID: "x"}); err != nil {
+ 		t.Fatalf("nil Request returned %v, want nil", err)
+ 	}
+ }
+ 
+ func TestRequestBlocksUntilApproved(t *testing.T) {
+-	b := newBroker(true)
++	b := newBroker(true, nil)
+ 	ctx := context.Background()
+ 
+ 	done := make(chan error, 1)
+ 	go func() {
+-		done <- b.Request(ctx, 7, Request{ID: "call-1", Tool: "mcp__x__y"})
++		done <- b.Request(ctx, 7, 0, Request{ID: "call-1", Tool: "mcp__x__y"})
+ 	}()
+ 
+ 	// Wait until the request is registered.
+@@ -72,11 +72,11 @@ func TestRequestBlocksUntilApproved(t *testing.T) {
+ }
+ 
+ func TestRequestReturnsErrDenied(t *testing.T) {
+-	b := newBroker(true)
++	b := newBroker(true, nil)
+ 
+ 	done := make(chan error, 1)
+ 	go func() {
+-		done <- b.Request(context.Background(), 8, Request{ID: "call-2"})
++		done <- b.Request(context.Background(), 8, 0, Request{ID: "call-2"})
+ 	}()
+ 
+ 	deadline := time.Now().Add(2 * time.Second)
+@@ -102,11 +102,11 @@ func TestRequestReturnsErrDenied(t *testing.T) {
+ }
+ 
+ func TestCancelFlowUnblocksPending(t *testing.T) {
+-	b := newBroker(true)
++	b := newBroker(true, nil)
+ 
+ 	done := make(chan error, 1)
+ 	go func() {
+-		done <- b.Request(context.Background(), 9, Request{ID: "call-3"})
++		done <- b.Request(context.Background(), 9, 0, Request{ID: "call-3"})
+ 	}()
+ 
+ 	deadline := time.Now().Add(2 * time.Second)
+@@ -130,12 +130,12 @@ func TestCancelFlowUnblocksPending(t *testing.T) {
+ }
+ 
+ func TestRequestUnblocksOnContextCancel(t *testing.T) {
+-	b := newBroker(true)
++	b := newBroker(true, nil)
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 
+ 	done := make(chan error, 1)
+ 	go func() {
+-		done <- b.Request(ctx, 10, Request{ID: "call-4"})
++		done <- b.Request(ctx, 10, 0, Request{ID: "call-4"})
+ 	}()
+ 
+ 	deadline := time.Now().Add(2 * time.Second)
+@@ -159,9 +159,47 @@ func TestRequestUnblocksOnContextCancel(t *testing.T) {
+ }
+ 
+ func TestResolveUnknownReturnsErrNoPending(t *testing.T) {
+-	b := newBroker(true)
++	b := newBroker(true, nil)
+ 
+ 	if err := b.Resolve(99, "nope", Approved); !errors.Is(err, ErrNoPending) {
+ 		t.Fatalf("Resolve returned %v, want ErrNoPending", err)
+ 	}
+-}
+\ No newline at end of file
++}
++func TestEnabledForPerUser(t *testing.T) {
++	// Global off, but user 42 has the toggle on.
++	b := newBroker(false, func(userID int64) bool { return userID == 42 })
++
++	if b.Enabled() {
++		t.Fatal("global Enabled should be false")
++	}
++
++	if !b.EnabledFor(42) {
++		t.Fatal("user 42 should be enabled via per-user toggle")
++	}
++
++	if b.EnabledFor(7) {
++		t.Fatal("user 7 should not be enabled")
++	}
++}
++
++func TestGlobalEnabledOverridesPerUser(t *testing.T) {
++	// Global on: every user is enabled regardless of the per-user toggle.
++	b := newBroker(true, func(int64) bool { return false })
++
++	if !b.EnabledFor(7) {
++		t.Fatal("global flag should enable every user")
++	}
++}
++
++func TestPerUserToggleGatesRequest(t *testing.T) {
++	// Global off; only user 42 is enabled. User 7's Request must not block.
++	b := newBroker(false, func(userID int64) bool { return userID == 42 })
++
++	if err := b.Request(context.Background(), 1, 7, Request{ID: "call-u7"}); err != nil {
++		t.Fatalf("disabled user Request returned %v, want nil", err)
++	}
++
++	if got := b.List(1); got != nil {
++		t.Fatalf("disabled user should not register a pending approval, got %v", got)
++	}
++}
+diff --git a/backend/pkg/database/converter/converter.go b/backend/pkg/database/converter/converter.go
+index 122efce..69f7554 100644
+--- a/backend/pkg/database/converter/converter.go
++++ b/backend/pkg/database/converter/converter.go
+@@ -436,7 +436,8 @@ func ConvertPrompt(prompt database.Prompt) *model.UserPrompt {
+ 
+ func ConvertUserPreferences(pref database.UserPreference) *model.UserPreferences {
+ 	var data struct {
+-		FavoriteFlows []int64 `json:"favoriteFlows"`
++		FavoriteFlows  []int64 `json:"favoriteFlows"`
++		ManualApproval bool    `json:"manualApproval"`
+ 	}
+ 	if err := json.Unmarshal(pref.Preferences, &data); err != nil {
+ 		return &model.UserPreferences{
+@@ -451,8 +452,9 @@ func ConvertUserPreferences(pref database.UserPreference) *model.UserPreferences
+ 	}
+ 
+ 	return &model.UserPreferences{
+-		ID:            pref.UserID,
+-		FavoriteFlows: data.FavoriteFlows,
++		ID:             pref.UserID,
++		FavoriteFlows:  data.FavoriteFlows,
++		ManualApproval: data.ManualApproval,
+ 	}
+ }
+ 
+diff --git a/backend/pkg/database/querier.go b/backend/pkg/database/querier.go
+index da8aecd..bca95fb 100644
+--- a/backend/pkg/database/querier.go
++++ b/backend/pkg/database/querier.go
+@@ -47,6 +47,7 @@ type Querier interface {
+ 	DeleteAPIToken(ctx context.Context, id int64) (ApiToken, error)
+ 	DeleteAssistant(ctx context.Context, id int64) (Assistant, error)
+ 	DeleteFavoriteFlow(ctx context.Context, arg DeleteFavoriteFlowParams) (UserPreference, error)
++	SetManualApproval(ctx context.Context, arg SetManualApprovalParams) (UserPreference, error)
+ 	DeleteFlow(ctx context.Context, id int64) (Flow, error)
+ 	DeleteFlowAssistantLog(ctx context.Context, id int64) error
+ 	// Delete all memory-type documents for a specific flow.
+diff --git a/backend/pkg/database/user_preferences.sql.go b/backend/pkg/database/user_preferences.sql.go
+index 8e87033..c01133f 100644
+--- a/backend/pkg/database/user_preferences.sql.go
++++ b/backend/pkg/database/user_preferences.sql.go
+@@ -10,6 +10,39 @@ import (
+ 	"encoding/json"
+ )
+ 
++const setManualApproval = `-- name: SetManualApproval :one
++INSERT INTO user_preferences (user_id, preferences)
++VALUES (
++  $1::bigint,
++  jsonb_build_object('manualApproval', $2::boolean)
++)
++ON CONFLICT (user_id) DO UPDATE
++SET preferences = jsonb_set(
++  user_preferences.preferences,
++  '{manualApproval}',
++  to_jsonb($2::boolean)
++)
++RETURNING id, user_id, preferences, created_at, updated_at
++`
++
++type SetManualApprovalParams struct {
++	UserID         int64 `json:"user_id"`
++	ManualApproval bool  `json:"manual_approval"`
++}
++
++func (q *Queries) SetManualApproval(ctx context.Context, arg SetManualApprovalParams) (UserPreference, error) {
++	row := q.db.QueryRowContext(ctx, setManualApproval, arg.UserID, arg.ManualApproval)
++	var i UserPreference
++	err := row.Scan(
++		&i.ID,
++		&i.UserID,
++		&i.Preferences,
++		&i.CreatedAt,
++		&i.UpdatedAt,
++	)
++	return i, err
++}
++
+ const addFavoriteFlow = `-- name: AddFavoriteFlow :one
+ INSERT INTO user_preferences (user_id, preferences)
+ VALUES (
+diff --git a/backend/pkg/graph/generated.go b/backend/pkg/graph/generated.go
+index 6f1ceff..be7507f 100644
+--- a/backend/pkg/graph/generated.go
++++ b/backend/pkg/graph/generated.go
+@@ -405,6 +405,7 @@ type ComplexityRoot struct {
+ 		RenameFlow              func(childComplexity int, flowID int64, title string) int
+ 		RenameKnowledgeDocument func(childComplexity int, id string, question string) int
+ 		ResolveApproval         func(childComplexity int, flowID int64, requestID string, approved bool) int
++		SetManualApproval       func(childComplexity int, manualApproval bool) int
+ 		StopAssistant           func(childComplexity int, flowID int64, assistantID int64) int
+ 		StopFlow                func(childComplexity int, flowID int64) int
+ 		TestAgent               func(childComplexity int, typeArg model.ProviderType, agentType model.AgentConfigType, agent model.AgentConfig, simple *model.AgentConfig) int
+@@ -756,8 +757,9 @@ type ComplexityRoot struct {
+ 	}
+ 
+ 	UserPreferences struct {
+-		FavoriteFlows func(childComplexity int) int
+-		ID            func(childComplexity int) int
++		FavoriteFlows  func(childComplexity int) int
++		ID             func(childComplexity int) int
++		ManualApproval func(childComplexity int) int
+ 	}
+ 
+ 	UserPrompt struct {
+@@ -834,6 +836,7 @@ type MutationResolver interface {
+ 	DeleteAPIToken(ctx context.Context, tokenID string) (bool, error)
+ 	AddFavoriteFlow(ctx context.Context, flowID int64) (model.ResultType, error)
+ 	DeleteFavoriteFlow(ctx context.Context, flowID int64) (model.ResultType, error)
++	SetManualApproval(ctx context.Context, manualApproval bool) (model.ResultType, error)
+ 	CreateFlowTemplate(ctx context.Context, input model.CreateFlowTemplateInput) (*model.FlowTemplate, error)
+ 	UpdateFlowTemplate(ctx context.Context, templateID int64, input model.UpdateFlowTemplateInput) (*model.FlowTemplate, error)
+ 	DeleteFlowTemplate(ctx context.Context, templateID int64) (model.ResultType, error)
+@@ -2639,6 +2642,17 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
+ 		}
+ 
+ 		return e.ComplexityRoot.Mutation.ResolveApproval(childComplexity, args["flowId"].(int64), args["requestId"].(string), args["approved"].(bool)), true
++	case "Mutation.setManualApproval":
++		if e.ComplexityRoot.Mutation.SetManualApproval == nil {
++			break
++		}
++
++		args, err := ec.field_Mutation_setManualApproval_args(ctx, rawArgs)
++		if err != nil {
++			return 0, false
++		}
++
++		return e.ComplexityRoot.Mutation.SetManualApproval(childComplexity, args["manualApproval"].(bool)), true
+ 	case "Mutation.stopAssistant":
+ 		if e.ComplexityRoot.Mutation.StopAssistant == nil {
+ 			break
+@@ -4577,6 +4591,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
+ 		}
+ 
+ 		return e.ComplexityRoot.UserPreferences.ID(childComplexity), true
++	case "UserPreferences.manualApproval":
++		if e.ComplexityRoot.UserPreferences.ManualApproval == nil {
++			break
++		}
++
++		return e.ComplexityRoot.UserPreferences.ManualApproval(childComplexity), true
+ 
+ 	case "UserPrompt.createdAt":
+ 		if e.ComplexityRoot.UserPrompt.CreatedAt == nil {
+@@ -6080,6 +6100,8 @@ func (ec *executionContext) childFields_UserPreferences(ctx context.Context, fie
+ 		return ec.fieldContext_UserPreferences_id(ctx, field)
+ 	case "favoriteFlows":
+ 		return ec.fieldContext_UserPreferences_favoriteFlows(ctx, field)
++	case "manualApproval":
++		return ec.fieldContext_UserPreferences_manualApproval(ctx, field)
+ 	}
+ 	return nil, fmt.Errorf("no field named %q was found under type UserPreferences", field.Name)
+ }
+@@ -6804,6 +6826,20 @@ func (ec *executionContext) field_Mutation_resolveApproval_args(ctx context.Cont
+ 	return args, nil
+ }
+ 
++func (ec *executionContext) field_Mutation_setManualApproval_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
++	var err error
++	args := map[string]any{}
++	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "manualApproval",
++		func(ctx context.Context, v any) (bool, error) {
++			return ec.unmarshalNBoolean2bool(ctx, v)
++		})
++	if err != nil {
++		return nil, err
++	}
++	args["manualApproval"] = arg0
++	return args, nil
++}
++
+ func (ec *executionContext) field_Mutation_stopAssistant_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+ 	var err error
+ 	args := map[string]any{}
+@@ -14850,6 +14886,50 @@ func (ec *executionContext) fieldContext_Mutation_deleteFavoriteFlow(ctx context
+ 	return fc, nil
+ }
+ 
++func (ec *executionContext) _Mutation_setManualApproval(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_Mutation_setManualApproval(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			fc := graphql.GetFieldContext(ctx)
++			return ec.Resolvers.Mutation().SetManualApproval(ctx, fc.Args["manualApproval"].(bool))
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v model.ResultType) graphql.Marshaler {
++			return ec.marshalNResultType2pentagiᚋpkgᚋgraphᚋmodelᚐResultType(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_Mutation_setManualApproval(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	fc = &graphql.FieldContext{
++		Object:     "Mutation",
++		Field:      field,
++		IsMethod:   true,
++		IsResolver: true,
++		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return nil, errors.New("field of type ResultType does not have child fields")
++		},
++	}
++	defer func() {
++		if r := recover(); r != nil {
++			err = ec.Recover(ctx, r)
++			ec.Error(ctx, err)
++		}
++	}()
++	ctx = graphql.WithFieldContext(ctx, fc)
++	if fc.Args, err = ec.field_Mutation_setManualApproval_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
++		ec.Error(ctx, err)
++		return fc, err
++	}
++	return fc, nil
++}
++
+ func (ec *executionContext) _Mutation_createFlowTemplate(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+@@ -23108,6 +23188,29 @@ func (ec *executionContext) fieldContext_UserPreferences_favoriteFlows(_ context
+ 	return graphql.NewScalarFieldContext("UserPreferences", field, false, false, errors.New("field of type ID does not have child fields"))
+ }
+ 
++func (ec *executionContext) _UserPreferences_manualApproval(ctx context.Context, field graphql.CollectedField, obj *model.UserPreferences) (ret graphql.Marshaler) {
++	return graphql.ResolveField(
++		ctx,
++		ec.OperationContext,
++		field,
++		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
++			return ec.fieldContext_UserPreferences_manualApproval(ctx, field)
++		},
++		func(ctx context.Context) (any, error) {
++			return obj.ManualApproval, nil
++		},
++		nil,
++		func(ctx context.Context, selections ast.SelectionSet, v bool) graphql.Marshaler {
++			return ec.marshalNBoolean2bool(ctx, selections, v)
++		},
++		true,
++		true,
++	)
++}
++func (ec *executionContext) fieldContext_UserPreferences_manualApproval(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
++	return graphql.NewScalarFieldContext("UserPreferences", field, false, false, errors.New("field of type Boolean does not have child fields"))
++}
++
+ func (ec *executionContext) _UserPrompt_id(ctx context.Context, field graphql.CollectedField, obj *model.UserPrompt) (ret graphql.Marshaler) {
+ 	return graphql.ResolveField(
+ 		ctx,
+@@ -28302,6 +28405,13 @@ func (ec *executionContext) _Mutation(ctx context.Context, sel ast.SelectionSet)
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
++		case "setManualApproval":
++			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
++				return ec._Mutation_setManualApproval(ctx, field)
++			})
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
+ 		case "createFlowTemplate":
+ 			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
+ 				return ec._Mutation_createFlowTemplate(ctx, field)
+@@ -31295,6 +31405,11 @@ func (ec *executionContext) _UserPreferences(ctx context.Context, sel ast.Select
+ 			if out.Values[i] == graphql.Null {
+ 				out.Invalids++
+ 			}
++		case "manualApproval":
++			out.Values[i] = ec._UserPreferences_manualApproval(ctx, field, obj)
++			if out.Values[i] == graphql.Null {
++				out.Invalids++
++			}
+ 		default:
+ 			panic("unknown field " + strconv.Quote(field.Name))
+ 		}
+diff --git a/backend/pkg/graph/model/models_gen.go b/backend/pkg/graph/model/models_gen.go
+index 4dc3e92..12e4895 100644
+--- a/backend/pkg/graph/model/models_gen.go
++++ b/backend/pkg/graph/model/models_gen.go
+@@ -671,8 +671,9 @@ type UsageStats struct {
+ }
+ 
+ type UserPreferences struct {
+-	ID            int64   `json:"id"`
+-	FavoriteFlows []int64 `json:"favoriteFlows"`
++	ID             int64   `json:"id"`
++	FavoriteFlows  []int64 `json:"favoriteFlows"`
++	ManualApproval bool    `json:"manualApproval"`
+ }
+ 
+ type UserPrompt struct {
+diff --git a/backend/pkg/graph/schema.graphqls b/backend/pkg/graph/schema.graphqls
+index e13b7ed..dc53bc6 100644
+--- a/backend/pkg/graph/schema.graphqls
++++ b/backend/pkg/graph/schema.graphqls
+@@ -230,6 +230,7 @@ type VersionInfo {
+ type UserPreferences {
+   id: ID!
+   favoriteFlows: [ID!]!
++  manualApproval: Boolean!
+ }
+ 
+ # ==================== Flow Template Types ====================
+@@ -1172,6 +1173,7 @@ type Mutation {
+   # User preferences management
+   addFavoriteFlow(flowId: ID!): ResultType!
+   deleteFavoriteFlow(flowId: ID!): ResultType!
++  setManualApproval(manualApproval: Boolean!): ResultType!
+ 
+   # Flow Templates management
+   createFlowTemplate(input: CreateFlowTemplateInput!): FlowTemplate!
+diff --git a/backend/pkg/graph/schema.resolvers.go b/backend/pkg/graph/schema.resolvers.go
+index 5f87e98..9c2ba34 100644
+--- a/backend/pkg/graph/schema.resolvers.go
++++ b/backend/pkg/graph/schema.resolvers.go
+@@ -1070,6 +1070,40 @@ func (r *mutationResolver) DeleteFavoriteFlow(ctx context.Context, flowID int64)
+ 	return model.ResultTypeSuccess, nil
+ }
+ 
++// SetManualApproval is the resolver for the setManualApproval field.
++func (r *mutationResolver) SetManualApproval(ctx context.Context, manualApproval bool) (model.ResultType, error) {
++	uid, _, err := validatePermission(ctx, "settings.user.edit")
++	if err != nil {
++		return model.ResultTypeError, err
++	}
++
++	isUserSession, err := validateUserType(ctx, userSessionTypes...)
++	if err != nil {
++		return model.ResultTypeError, err
++	}
++
++	if !isUserSession {
++		return model.ResultTypeError, fmt.Errorf("unauthorized: non-user session is not allowed to change manual approval")
++	}
++
++	r.Logger.WithFields(logrus.Fields{
++		"uid":            uid,
++		"manualApproval": manualApproval,
++	}).Debug("set manual approval")
++
++	prefs, err := r.DB.SetManualApproval(ctx, database.SetManualApprovalParams{
++		UserID:         uid,
++		ManualApproval: manualApproval,
++	})
++	if err != nil {
++		return model.ResultTypeError, fmt.Errorf("failed to set manual approval: %w", err)
++	}
++
++	r.Subscriptions.NewSettingsPublisher(uid).SettingsUserUpdated(ctx, prefs)
++
++	return model.ResultTypeSuccess, nil
++}
++
+ // CreateFlowTemplate is the resolver for the createFlowTemplate field.
+ func (r *mutationResolver) CreateFlowTemplate(ctx context.Context, input model.CreateFlowTemplateInput) (*model.FlowTemplate, error) {
+ 	uid, _, err := validatePermission(ctx, "templates.create")
+diff --git a/backend/pkg/tools/executor.go b/backend/pkg/tools/executor.go
+index ec24d70..71b4b6a 100644
+--- a/backend/pkg/tools/executor.go
++++ b/backend/pkg/tools/executor.go
+@@ -318,8 +318,8 @@ func (ce *customExecutor) Execute(
+ 	// Manual approval (HITL): when AGENT_MANUAL_APPROVAL is on, an external-
+ 	// boundary tool call pauses here until an operator approves it in the flow
+ 	// UI. Blocking on the flow context means a Stop unblocks the call cleanly.
+-	if broker := approval.Default(); broker.Enabled() && external {
+-		if err := broker.Request(ctx, ce.flowID, approval.Request{
++	if broker := approval.Default(); broker.EnabledFor(ce.userID) && external {
++		if err := broker.Request(ctx, ce.flowID, ce.userID, approval.Request{
+ 			ID:        id,
+ 			Tool:      name,
+ 			Args:      string(args),
+diff --git a/backend/pkg/tools/tools.go b/backend/pkg/tools/tools.go
+index c2af98b..f8f2940 100644
+--- a/backend/pkg/tools/tools.go
++++ b/backend/pkg/tools/tools.go
+@@ -417,8 +417,23 @@ func NewFlowToolsExecutor(
+ 		Secrets: cfg.GetSecretPatterns(),
+ 	})
+ 	// Build the process-global manual-approval broker once (same startup-fixed
+-	// contract as the guardrail). Off by default.
+-	approval.Init(cfg.AgentManualApproval)
++	// contract as the guardrail). Off by default; a user's own Settings toggle
++	// (user_preferences.manualApproval) can also turn it on for that user.
++	approval.Init(cfg.AgentManualApproval, func(userID int64) bool {
++		pref, err := db.GetUserPreferencesByUserID(context.Background(), userID)
++		if err != nil {
++			return false
++		}
++
++		var data struct {
++			ManualApproval bool `json:"manualApproval"`
++		}
++		if err := json.Unmarshal(pref.Preferences, &data); err != nil {
++			return false
++		}
++
++		return data.ManualApproval
++	})
+ 
+ 	return &flowToolsExecutor{
+ 		db:          db,
+diff --git a/backend/sqlc/models/user_preferences.sql b/backend/sqlc/models/user_preferences.sql
+index 2d24019..92a5468 100644
+--- a/backend/sqlc/models/user_preferences.sql
++++ b/backend/sqlc/models/user_preferences.sql
+@@ -66,3 +66,17 @@ SET preferences = jsonb_set(
+ )
+ WHERE user_id = sqlc.arg(user_id)::bigint
+ RETURNING *;
++
++-- name: SetManualApproval :one
++INSERT INTO user_preferences (user_id, preferences)
++VALUES (
++  sqlc.arg(user_id)::bigint,
++  jsonb_build_object('manualApproval', sqlc.arg(manual_approval)::boolean)
++)
++ON CONFLICT (user_id) DO UPDATE
++SET preferences = jsonb_set(
++  user_preferences.preferences,
++  '{manualApproval}',
++  to_jsonb(sqlc.arg(manual_approval)::boolean)
++)
++RETURNING *;
+diff --git a/frontend/e2e/mocks/cassettes/base.ts b/frontend/e2e/mocks/cassettes/base.ts
+index dd918bb..d9aaec5 100644
+--- a/frontend/e2e/mocks/cassettes/base.ts
++++ b/frontend/e2e/mocks/cassettes/base.ts
+@@ -56,6 +56,7 @@ const settingsUser: ResultOf<typeof SettingsUserDocument> = {
+     settingsUser: entity('UserPreferences', {
+         favoriteFlows: [],
+         id: SIGNED_IN_USER_ID,
++        manualApproval: false,
+     }),
+ };
+ 
+diff --git a/frontend/graphql-schema.graphql b/frontend/graphql-schema.graphql
+index fb63f06..9ba03a1 100644
+--- a/frontend/graphql-schema.graphql
++++ b/frontend/graphql-schema.graphql
+@@ -1047,6 +1047,7 @@ query searchKnowledge($query: String!, $filter: KnowledgeFilter, $limit: Int) {
+ fragment userPreferencesFragment on UserPreferences {
+     id
+     favoriteFlows
++    manualApproval
+ }
+ 
+ # ==================== Queries ====================
+@@ -1066,6 +1067,9 @@ mutation addFavoriteFlow($flowId: ID!) {
+ mutation deleteFavoriteFlow($flowId: ID!) {
+     deleteFavoriteFlow(flowId: $flowId)
+ }
++mutation setManualApproval($manualApproval: Boolean!) {
++    setManualApproval(manualApproval: $manualApproval)
++}
+ 
+ mutation anonymizeText($text: String!) {
+     anonymizeText(text: $text)
+diff --git a/frontend/src/features/settings/use-manual-approval.ts b/frontend/src/features/settings/use-manual-approval.ts
+new file mode 100644
+index 0000000..fdafeb6
+--- /dev/null
++++ b/frontend/src/features/settings/use-manual-approval.ts
+@@ -0,0 +1,43 @@
++import { useMutation, useQuery, useSubscription } from '@apollo/client/react';
++import { useCallback } from 'react';
++import { toast } from 'sonner';
++
++import { SetManualApprovalDocument, SettingsUserDocument, SettingsUserUpdatedDocument } from '@/graphql/types';
++import { Log } from '@/lib/log';
++import { useUser } from '@/providers/user-provider';
++
++/**
++ * Reads and toggles the per-user manual-approval (HITL) preference. The flag is
++ * persisted in the user's preferences (user_preferences.manualApproval) and
++ * pushed to other tabs via the settingsUserUpdated subscription.
++ */
++export function useManualApproval() {
++    const { authInfo, isAuthenticated } = useUser();
++    const shouldFetch = Boolean(authInfo && authInfo.type !== 'guest' && isAuthenticated());
++
++    const { data, loading } = useQuery(SettingsUserDocument, {
++        fetchPolicy: 'cache-and-network',
++        skip: !shouldFetch,
++    });
++
++    useSubscription(SettingsUserUpdatedDocument, { skip: !shouldFetch });
++
++    const [setManualApprovalMutation, { loading: isSaving }] = useMutation(SetManualApprovalDocument);
++
++    const manualApproval = data?.settingsUser?.manualApproval ?? false;
++
++    const setManualApproval = useCallback(
++        async (value: boolean) => {
++            try {
++                await setManualApprovalMutation({ variables: { manualApproval: value } });
++            } catch (error) {
++                const description = error instanceof Error ? error.message : 'Failed to update manual approval';
++                toast.error('Failed to update manual approval', { description });
++                Log.error('Error updating manual approval:', error);
++            }
++        },
++        [setManualApprovalMutation],
++    );
++
++    return { isLoading: loading, isSaving, manualApproval, setManualApproval };
++}
+diff --git a/frontend/src/graphql/types.ts b/frontend/src/graphql/types.ts
+index 9276107..614857f 100644
+--- a/frontend/src/graphql/types.ts
++++ b/frontend/src/graphql/types.ts
+@@ -1052,7 +1052,7 @@ export type SearchKnowledgeQueryVariables = Exact<{
+ 
+ export type SearchKnowledgeQuery = { searchKnowledge: Array<KnowledgeDocumentWithScoreFragmentFragment> };
+ 
+-export type UserPreferencesFragmentFragment = { id: string; favoriteFlows: Array<string> };
++export type UserPreferencesFragmentFragment = { id: string; favoriteFlows: Array<string>; manualApproval: boolean };
+ 
+ export type SettingsUserQueryVariables = Exact<{ [key: string]: never }>;
+ 
+@@ -1070,6 +1070,12 @@ export type DeleteFavoriteFlowMutationVariables = Exact<{
+ 
+ export type DeleteFavoriteFlowMutation = { deleteFavoriteFlow: ResultType };
+ 
++export type SetManualApprovalMutationVariables = Exact<{
++    manualApproval: boolean;
++}>;
++
++export type SetManualApprovalMutation = { setManualApproval: ResultType };
++
+ export type AnonymizeTextMutationVariables = Exact<{
+     text: string;
+ }>;
+@@ -3516,6 +3522,7 @@ export const UserPreferencesFragmentFragmentDoc = {
+                 selections: [
+                     { kind: 'Field', name: { kind: 'Name', value: 'id' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'favoriteFlows' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'manualApproval' } },
+                 ],
+             },
+         },
+@@ -7713,6 +7720,7 @@ export const SettingsUserDocument = {
+                 selections: [
+                     { kind: 'Field', name: { kind: 'Name', value: 'id' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'favoriteFlows' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'manualApproval' } },
+                 ],
+             },
+         },
+@@ -7784,6 +7792,42 @@ export const DeleteFavoriteFlowDocument = {
+         },
+     ],
+ } as unknown as DocumentNode<DeleteFavoriteFlowMutation, DeleteFavoriteFlowMutationVariables>;
++export const SetManualApprovalDocument = {
++    kind: 'Document',
++    definitions: [
++        {
++            kind: 'OperationDefinition',
++            operation: 'mutation',
++            name: { kind: 'Name', value: 'setManualApproval' },
++            variableDefinitions: [
++                {
++                    kind: 'VariableDefinition',
++                    variable: { kind: 'Variable', name: { kind: 'Name', value: 'manualApproval' } },
++                    type: {
++                        kind: 'NonNullType',
++                        type: { kind: 'NamedType', name: { kind: 'Name', value: 'Boolean' } },
++                    },
++                },
++            ],
++            selectionSet: {
++                kind: 'SelectionSet',
++                selections: [
++                    {
++                        kind: 'Field',
++                        name: { kind: 'Name', value: 'setManualApproval' },
++                        arguments: [
++                            {
++                                kind: 'Argument',
++                                name: { kind: 'Name', value: 'manualApproval' },
++                                value: { kind: 'Variable', name: { kind: 'Name', value: 'manualApproval' } },
++                            },
++                        ],
++                    },
++                ],
++            },
++        },
++    ],
++} as unknown as DocumentNode<SetManualApprovalMutation, SetManualApprovalMutationVariables>;
+ export const AnonymizeTextDocument = {
+     kind: 'Document',
+     definitions: [
+@@ -12688,6 +12732,7 @@ export const SettingsUserUpdatedDocument = {
+                 selections: [
+                     { kind: 'Field', name: { kind: 'Name', value: 'id' } },
+                     { kind: 'Field', name: { kind: 'Name', value: 'favoriteFlows' } },
++                    { kind: 'Field', name: { kind: 'Name', value: 'manualApproval' } },
+                 ],
+             },
+         },
+diff --git a/frontend/src/pages/settings/settings-account.test.tsx b/frontend/src/pages/settings/settings-account.test.tsx
+index f97ca6c..580e54e 100644
+--- a/frontend/src/pages/settings/settings-account.test.tsx
++++ b/frontend/src/pages/settings/settings-account.test.tsx
+@@ -8,6 +8,15 @@ vi.mock('@/providers/user-provider', () => ({
+     useUser: () => ({ authInfo: authState.value, patchUser: vi.fn(), refreshAuthInfo: vi.fn() }),
+ }));
+ 
++vi.mock('@/features/settings/use-manual-approval', () => ({
++    useManualApproval: () => ({
++        isLoading: false,
++        isSaving: false,
++        manualApproval: false,
++        setManualApproval: vi.fn(),
++    }),
++}));
++
+ import { SidebarProvider } from '@/components/ui/sidebar';
+ 
+ import SettingsAccount from './settings-account';
+diff --git a/frontend/src/pages/settings/settings-account.tsx b/frontend/src/pages/settings/settings-account.tsx
+index 8647ace..0f4252e 100644
+--- a/frontend/src/pages/settings/settings-account.tsx
++++ b/frontend/src/pages/settings/settings-account.tsx
+@@ -7,9 +7,11 @@ import { AppHeader, AppHeaderContent, AppHeaderTitle } from '@/components/layout
+ import { Badge } from '@/components/ui/badge';
+ import { Button } from '@/components/ui/button';
+ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
++import { Switch } from '@/components/ui/switch';
+ import { EmailChangeForm } from '@/features/authentication/email-change-form';
+ import { NameChangeForm } from '@/features/authentication/name-change-form';
+ import { PasswordChangeForm } from '@/features/authentication/password-change-form';
++import { useManualApproval } from '@/features/settings/use-manual-approval';
+ import { formatAccountProvider } from '@/lib/utils/format';
+ import { useUser } from '@/providers/user-provider';
+ 
+@@ -19,6 +21,12 @@ function SettingsAccount() {
+     const { authInfo } = useUser();
+     const user = authInfo?.user;
+     const [editingSections, setEditingSections] = useState<Set<EditingSection>>(new Set());
++    const {
++        isLoading: isManualApprovalLoading,
++        isSaving: isManualApprovalSaving,
++        manualApproval,
++        setManualApproval,
++    } = useManualApproval();
+ 
+     if (!user) {
+         return null;
+@@ -165,6 +173,24 @@ function SettingsAccount() {
+                         </CardContent>
+                     </Card>
+                 )}
++
++                <Card>
++                    <CardHeader className="flex-row items-start justify-between gap-4">
++                        <div className="grid gap-1.5">
++                            <CardTitle>Manual approval</CardTitle>
++                            <CardDescription>
++                                Pause external tool calls (MCP, web/search) and wait for you to approve them before they
++                                run.
++                            </CardDescription>
++                        </div>
++                        <Switch
++                            aria-label="Manual approval"
++                            checked={manualApproval}
++                            disabled={isManualApprovalLoading || isManualApprovalSaving}
++                            onCheckedChange={(checked) => void setManualApproval(checked)}
++                        />
++                    </CardHeader>
++                </Card>
+             </div>
+         </>
+     );
