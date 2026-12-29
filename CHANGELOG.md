@@ -3,6 +3,22 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.11.1] - 2026-12-29
+### Fixed
+- Settings pages could not scroll: on every Settings sub-page, content taller
+  than the viewport (first visible on the MCP Servers list) was clipped with no
+  way to scroll to it (core/patches/0012-settings-scroll-fix.patch). **Cause:**
+  below app-layout's single `overflow-hidden` box the whole column is
+  `min-h`-only (SidebarProvider, SidebarInset), so a tall sub-page grew past the
+  clip instead of scrolling. Main-area pages dodge this by giving their own body
+  a definite height; the Settings sub-pages (sticky AppHeader + a plain `p-4`
+  body) never had a bounded scroll container, and the usage status bar (0010)
+  shrinking the shell height made the overflow easy to hit. **Fix:** one
+  definite-height scroll container in `settings-layout.tsx`
+  (`h-[var(--app-shell-h,100svh)] overflow-y-auto`, reusing the shell-height var
+  that already excludes the status bar), so all sub-pages scroll and each sticky
+  header pins to the top. Frontend-only, no migration.
+
 ## [0.11.0] - 2026-12-29
 ### Added
 - Web-hacking MCP server presets: a one-click catalogue on the Settings → MCP

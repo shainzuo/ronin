@@ -1,0 +1,21 @@
+diff --git a/frontend/src/components/layouts/settings/settings-layout.tsx b/frontend/src/components/layouts/settings/settings-layout.tsx
+index 8bec7be..3d2bd2b 100644
+--- a/frontend/src/components/layouts/settings/settings-layout.tsx
++++ b/frontend/src/components/layouts/settings/settings-layout.tsx
+@@ -8,7 +8,15 @@ function SettingsLayout() {
+         <SidebarProvider>
+             <SettingsSidebar />
+             <SidebarInset>
+-                <Outlet />
++                {/* The app column below app-layout's one overflow-hidden box is all
++                    min-height, so a settings sub-page taller than the viewport would
++                    overflow the inset and clip with no way to scroll. Bound this
++                    region to the shell height (which already excludes the usage bar)
++                    and let it scroll; each sub-page's own AppHeader is sticky, so it
++                    pins to the top of this container. */}
++                <div className="h-[var(--app-shell-h,100svh)] overflow-y-auto">
++                    <Outlet />
++                </div>
+             </SidebarInset>
+         </SidebarProvider>
+     );
