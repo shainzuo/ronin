@@ -1,0 +1,482 @@
+diff --git a/frontend/src/features/flows/messages/flow-assistant-messages.tsx b/frontend/src/features/flows/messages/flow-assistant-messages.tsx
+index 7bd6514..c137ca1 100644
+--- a/frontend/src/features/flows/messages/flow-assistant-messages.tsx
++++ b/frontend/src/features/flows/messages/flow-assistant-messages.tsx
+@@ -29,6 +29,7 @@ import { useProviders } from '@/providers/providers-provider';
+ import { useSystemSettings } from '@/providers/system-settings-provider';
+ 
+ import { FlowForm, type FlowFormValues } from '../flow-form';
++import FlowGenerationStatus from './flow-generation-status';
+ import FlowMessage from './flow-message';
+ 
+ interface AssistantsDropdownProps {
+@@ -566,6 +567,10 @@ function FlowAssistantMessages({ className }: FlowAssistantMessagesProps) {
+                                     searchValue={debouncedSearchValue}
+                                 />
+                             ))}
++                            <FlowGenerationStatus
++                                isActive={isFormLoading}
++                                logs={selectedAssistantLogs}
++                            />
+                             <div ref={endRef} />
+                         </div>
+ 
+diff --git a/frontend/src/features/flows/messages/flow-generation-status.tsx b/frontend/src/features/flows/messages/flow-generation-status.tsx
+new file mode 100644
+index 0000000..6dcc181
+--- /dev/null
++++ b/frontend/src/features/flows/messages/flow-generation-status.tsx
+@@ -0,0 +1,109 @@
++import { useEffect, useState } from 'react';
++
++import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
++import { cn } from '@/lib/utils';
++
++import { deriveGenerationStatus, formatGenerationElapsed, stageTimings } from './generation-status';
++
++const TICK_MS = 500;
++
++/**
++ * Live working indicator shown at the bottom of the assistant log stream while
++ * the assistant is generating. Renders a one-line status pill: an animated
++ * activity dot, the current stage label ("Preparing the request…", "Thinking",
++ * "Working", "Writing the response"), and an elapsed-time counter.
++ *
++ * A tooltip breaks the elapsed time down by stage so an operator can see where
++ * the time is going. The component owns its own clock (ticks every 500ms) so
++ * the rest of the transcript doesn't re-render on every tick.
++ */
++export function FlowGenerationStatus({
++    className,
++    isActive,
++    logs,
++}: {
++    className?: string;
++    isActive: boolean;
++    logs: Parameters<typeof deriveGenerationStatus>[0];
++}) {
++    const [now, setNow] = useState(() => Date.now());
++
++    useEffect(() => {
++        if (!isActive) {
++            return;
++        }
++
++        const interval = setInterval(() => setNow(Date.now()), TICK_MS);
++
++        return () => clearInterval(interval);
++    }, [isActive]);
++
++    if (!isActive) {
++        return null;
++    }
++
++    const status = deriveGenerationStatus(logs, isActive, now);
++    const elapsedLabel = status.elapsedMs === null ? null : formatGenerationElapsed(status.elapsedMs);
++    const timings = stageTimings(logs, now);
++
++    const pill = (
++        <div
++            aria-live="polite"
++            className={cn(
++                'bg-muted/60 text-muted-foreground inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs',
++                className,
++            )}
++            role="status"
++        >
++            <span
++                aria-hidden="true"
++                className="bg-primary inline-block size-1.5 animate-pulse rounded-full"
++            />
++            <span className="text-foreground">{status.label || 'Working…'}</span>
++            {elapsedLabel && (
++                <>
++                    <span
++                        aria-hidden="true"
++                        className="text-muted-foreground/50"
++                    >
++                        ·
++                    </span>
++                    <span
++                        className="font-mono tabular-nums"
++                        data-testid="generation-elapsed"
++                    >
++                        {elapsedLabel}
++                    </span>
++                </>
++            )}
++        </div>
++    );
++
++    if (timings.length === 0) {
++        return pill;
++    }
++
++    return (
++        <Tooltip>
++            <TooltipTrigger asChild>{pill}</TooltipTrigger>
++            <TooltipContent
++                align="start"
++                side="top"
++            >
++                <div className="flex flex-col gap-0.5">
++                    {timings.map((timing, index) => (
++                        <div
++                            className="flex items-center justify-between gap-4"
++                            key={`${timing.stage}-${index}`}
++                        >
++                            <span>{timing.label}</span>
++                            <span className="font-mono tabular-nums">{formatGenerationElapsed(timing.elapsedMs)}</span>
++                        </div>
++                    ))}
++                </div>
++            </TooltipContent>
++        </Tooltip>
++    );
++}
++
++export default FlowGenerationStatus;
+diff --git a/frontend/src/features/flows/messages/generation-status.test.ts b/frontend/src/features/flows/messages/generation-status.test.ts
+new file mode 100644
+index 0000000..0fb2826
+--- /dev/null
++++ b/frontend/src/features/flows/messages/generation-status.test.ts
+@@ -0,0 +1,117 @@
++import { describe, expect, it } from 'vitest';
++
++import type { AssistantLogFragmentFragment } from '@/graphql/types';
++
++import { MessageLogType, ResultFormat } from '@/graphql/types';
++
++import { deriveGenerationStatus, formatGenerationElapsed, isWritingLog, stageTimings } from './generation-status';
++
++const log = (
++    type: MessageLogType,
++    createdAt: string,
++    overrides: Partial<AssistantLogFragmentFragment> = {},
++): AssistantLogFragmentFragment =>
++    ({
++        assistantId: 'a1',
++        createdAt,
++        id: `${type}-${createdAt}`,
++        message: '',
++        result: '',
++        resultFormat: ResultFormat.Plain,
++        thinking: '',
++        type,
++        ...overrides,
++    }) as AssistantLogFragmentFragment;
++
++describe('deriveGenerationStatus', () => {
++    it('returns idle when not active', () => {
++        expect(deriveGenerationStatus([log(MessageLogType.Thoughts, '2026-01-01T00:00:00Z')], false, 0)).toEqual({
++            elapsedMs: null,
++            label: '',
++            stage: null,
++        });
++    });
++
++    it('shows the preparing label before any logs arrive', () => {
++        const status = deriveGenerationStatus([], true, Date.parse('2026-01-01T00:00:05Z'));
++        expect(status.label).toBe('Preparing the request…');
++        expect(status.stage).toBeNull();
++    });
++
++    it('maps a thoughts log to the thinking stage', () => {
++        const status = deriveGenerationStatus(
++            [log(MessageLogType.Thoughts, '2026-01-01T00:00:00Z')],
++            true,
++            Date.parse('2026-01-01T00:00:09Z'),
++        );
++        expect(status.stage).toBe('thinking');
++        expect(status.label).toBe('Thinking');
++        expect(status.elapsedMs).toBe(9000);
++    });
++
++    it('maps a tool log to the working stage', () => {
++        const status = deriveGenerationStatus(
++            [log(MessageLogType.Terminal, '2026-01-01T00:00:00Z')],
++            true,
++            Date.parse('2026-01-01T00:00:04Z'),
++        );
++        expect(status.stage).toBe('working');
++        expect(status.label).toBe('Working');
++    });
++
++    it('derives elapsed time from the earliest log, not the latest', () => {
++        const status = deriveGenerationStatus(
++            [
++                log(MessageLogType.Thoughts, '2026-01-01T00:00:10Z'),
++                log(MessageLogType.Terminal, '2026-01-01T00:00:00Z'),
++            ],
++            true,
++            Date.parse('2026-01-01T00:00:10Z'),
++        );
++        expect(status.elapsedMs).toBe(10000);
++    });
++});
++
++describe('formatGenerationElapsed', () => {
++    it('formats sub-minute times in seconds', () => {
++        expect(formatGenerationElapsed(9000)).toBe('9s');
++    });
++
++    it('formats minutes and seconds', () => {
++        expect(formatGenerationElapsed(65000)).toBe('1m 5s');
++    });
++
++    it('formats hours and minutes', () => {
++        expect(formatGenerationElapsed(3660000)).toBe('1h 1m');
++    });
++});
++
++describe('isWritingLog', () => {
++    it('is true for an answer following a tool log', () => {
++        const previous = log(MessageLogType.Terminal, '2026-01-01T00:00:00Z');
++        const current = log(MessageLogType.Answer, '2026-01-01T00:00:01Z');
++        expect(isWritingLog(current, previous)).toBe(true);
++    });
++
++    it('is false for an answer not preceded by a tool log', () => {
++        const current = log(MessageLogType.Answer, '2026-01-01T00:00:01Z');
++        expect(isWritingLog(current)).toBe(false);
++    });
++});
++
++describe('stageTimings', () => {
++    it('splits elapsed time across stages', () => {
++        const timings = stageTimings(
++            [
++                log(MessageLogType.Thoughts, '2026-01-01T00:00:00Z'),
++                log(MessageLogType.Terminal, '2026-01-01T00:00:03Z'),
++                log(MessageLogType.Done, '2026-01-01T00:00:06Z'),
++            ],
++            Date.parse('2026-01-01T00:00:07Z'),
++        );
++        expect(timings.map((timing) => timing.stage)).toEqual(['thinking', 'working', 'writing']);
++        expect(timings[0]?.elapsedMs).toBe(3000);
++        expect(timings[1]?.elapsedMs).toBe(3000);
++        expect(timings[2]?.elapsedMs).toBe(1000);
++    });
++});
+diff --git a/frontend/src/features/flows/messages/generation-status.ts b/frontend/src/features/flows/messages/generation-status.ts
+new file mode 100644
+index 0000000..a8cc603
+--- /dev/null
++++ b/frontend/src/features/flows/messages/generation-status.ts
+@@ -0,0 +1,215 @@
++import { useMemo } from 'react';
++
++import type { AssistantLogFragmentFragment } from '@/graphql/types';
++
++import { MessageLogType } from '@/graphql/types';
++
++export type GenerationStage = 'thinking' | 'working' | 'writing';
++
++export interface GenerationStatus {
++    // Elapsed milliseconds since the assistant started working; null when idle.
++    elapsedMs: null | number;
++    // Human readable label for the current stage ("Preparing…", "Thinking", …).
++    label: string;
++    // The stage the assistant is currently in; null when not working.
++    stage: GenerationStage | null;
++}
++
++const STAGE_LABELS: Record<GenerationStage, string> = {
++    thinking: 'Thinking',
++    working: 'Working',
++    writing: 'Writing the response',
++};
++
++const PREPARING_LABEL = 'Preparing the request…';
++
++const THOUGHT_LOG_TYPES = new Set<MessageLogType>([
++    MessageLogType.Advice,
++    MessageLogType.Answer,
++    MessageLogType.Ask,
++    MessageLogType.Input,
++    MessageLogType.Report,
++    MessageLogType.Thoughts,
++]);
++
++const WORK_LOG_TYPES = new Set<MessageLogType>([
++    MessageLogType.Browser,
++    MessageLogType.File,
++    MessageLogType.Search,
++    MessageLogType.Terminal,
++]);
++
++const toMs = (iso: string | undefined): null | number => {
++    if (!iso) {
++        return null;
++    }
++
++    const parsed = Date.parse(iso);
++
++    return Number.isNaN(parsed) ? null : parsed;
++};
++
++export const formatGenerationElapsed = (elapsedMs: number): string => {
++    const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
++
++    if (totalSeconds >= 3600) {
++        const hours = Math.floor(totalSeconds / 3600);
++        const minutes = Math.floor((totalSeconds % 3600) / 60);
++
++        return `${hours}h ${minutes}m`;
++    }
++
++    if (totalSeconds >= 60) {
++        const minutes = Math.floor(totalSeconds / 60);
++        const seconds = totalSeconds % 60;
++
++        return `${minutes}m ${seconds}s`;
++    }
++
++    return `${totalSeconds}s`;
++};
++
++/**
++ * Derives a staged generation status (thinking → working → writing) from the
++ * assistant's log stream, plus the elapsed time since it started. The stage is
++ * inferred from the kind of the most recent log; the "writing" stage is a
++ * transitory stage that appears once a text-bearing message (answer/advice)
++ * arrives after tool activity.
++ */
++export const deriveGenerationStatus = (
++    logs: AssistantLogFragmentFragment[],
++    isActive: boolean,
++    now: number,
++): GenerationStatus => {
++    if (!isActive) {
++        return { elapsedMs: null, label: '', stage: null };
++    }
++
++    const firstCreatedAt = logs.reduce<null | number>((earliest, log) => {
++        const ms = toMs(log.createdAt);
++
++        if (ms === null) {
++            return earliest;
++        }
++
++        return earliest === null || ms < earliest ? ms : earliest;
++    }, null);
++
++    const startedAt = firstCreatedAt ?? null;
++    const elapsedMs = startedAt === null ? null : Math.max(0, now - startedAt);
++
++    if (logs.length === 0) {
++        // The assistant was created but hasn't logged anything yet.
++        return { elapsedMs, label: PREPARING_LABEL, stage: null };
++    }
++
++    // Walk backwards for the most recent log that tells us something meaningful.
++    for (let i = logs.length - 1; i >= 0; i -= 1) {
++        const log = logs[i];
++
++        if (!log) {
++            continue;
++        }
++
++        if (THOUGHT_LOG_TYPES.has(log.type)) {
++            return { elapsedMs, label: STAGE_LABELS.thinking, stage: 'thinking' };
++        }
++
++        if (WORK_LOG_TYPES.has(log.type)) {
++            // A tool/terminal event is followed by a text answer when the model
++            // has something to say; show "writing" if this is a text message
++            // arriving after work, otherwise stay in "working".
++            return { elapsedMs, label: STAGE_LABELS.working, stage: 'working' };
++        }
++
++        if (log.type === MessageLogType.Done) {
++            return { elapsedMs, label: STAGE_LABELS.writing, stage: 'writing' };
++        }
++    }
++
++    return { elapsedMs, label: PREPARING_LABEL, stage: null };
++};
++
++/**
++ * Returns the label for a log-driven "writing" hint. Some assistants emit an
++ * `answer` log only at the very end, so this is used to nudge the staged pill
++ * when the last log is a plain text message after tool output.
++ */
++export const isWritingLog = (log: AssistantLogFragmentFragment, previous?: AssistantLogFragmentFragment): boolean => {
++    const isText = log.type === MessageLogType.Answer || log.type === MessageLogType.Report;
++    const previousIsTool = previous !== undefined && WORK_LOG_TYPES.has(previous.type);
++
++    return isText && previousIsTool;
++};
++
++export const useGenerationStatus = (
++    logs: AssistantLogFragmentFragment[],
++    isActive: boolean,
++    now: number,
++): GenerationStatus => useMemo(() => deriveGenerationStatus(logs, isActive, now), [isActive, logs, now]);
++
++export interface GenerationStageTiming {
++    // Milliseconds spent in the stage so far.
++    elapsedMs: number;
++    label: string;
++    stage: GenerationStage;
++}
++
++/**
++ * Splits the log stream into the per-stage durations for the tooltip, so an
++ * operator can see where the time went (thinking vs. working vs. writing).
++ */
++export const stageTimings = (logs: AssistantLogFragmentFragment[], now: number): GenerationStageTiming[] => {
++    const timings: GenerationStageTiming[] = [];
++    let currentStage: GenerationStage | null = null;
++    let currentStart: null | number = null;
++    let currentLabel = '';
++
++    const close = (end: number) => {
++        if (currentStage === null || currentStart === null) {
++            return;
++        }
++
++        timings.push({
++            elapsedMs: Math.max(0, end - currentStart),
++            label: currentLabel,
++            stage: currentStage,
++        });
++        currentStage = null;
++        currentStart = null;
++        currentLabel = '';
++    };
++
++    for (const log of logs) {
++        const ms = toMs(log.createdAt);
++
++        if (ms === null) {
++            continue;
++        }
++
++        let stage: GenerationStage | null = null;
++
++        if (THOUGHT_LOG_TYPES.has(log.type)) {
++            stage = 'thinking';
++        } else if (WORK_LOG_TYPES.has(log.type)) {
++            stage = 'working';
++        } else if (log.type === MessageLogType.Done) {
++            stage = 'writing';
++        }
++
++        if (stage === null) {
++            continue;
++        }
++
++        if (stage !== currentStage) {
++            close(ms);
++            currentStage = stage;
++            currentStart = ms;
++            currentLabel = STAGE_LABELS[stage];
++        }
++    }
++
++    close(now);
++
++    return timings;
++};

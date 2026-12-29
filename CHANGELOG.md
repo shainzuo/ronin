@@ -3,6 +3,25 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.14.0] - 2026-12-29
+### Added
+- Staged generation status pills with an elapsed timer on the Assistant message
+  stream (core/patches/0018-generation-status-pills.patch). While an assistant is
+  working, a live one-line pill sits at the bottom of its log stream showing an
+  animated activity dot, the current stage label (**Preparing the request…**,
+  **Thinking**, **Working**, **Writing the response**) and an elapsed-time
+  counter ticking every 500ms; a tooltip breaks the elapsed time down by stage
+  (thinking / working / writing). The stage is derived from the assistant's own
+  log stream (`MessageLogType`), so it works on the existing log feed with no
+  backend, GraphQL, schema or DB change (goose stays at pin 20260722). Frontend-
+  only: new `generation-status.ts` (stage derivation + stage timing helpers),
+  `flow-generation-status.tsx` (the pill) and a unit test, plus a 5-line hook
+  into `flow-assistant-messages.tsx`. The component owns its own clock so the
+  transcript does not re-render per tick. Verified: typecheck, lint and prettier
+  clean; 11 new tests (28 in the messages suite) pass; built + deployed
+  `ronin:internal` (upstream bfe9bf15); the live bundle carries
+  `generation-elapsed`; container healthy.
+
 ## [0.13.1] - 2026-12-29
 ### Fixed
 - The sidebar no longer runs behind the usage status bar. The desktop sidebar is
