@@ -1,0 +1,14 @@
+--- a/frontend/src/components/ui/sidebar.tsx
++++ b/frontend/src/components/ui/sidebar.tsx
+@@ -138,7 +138,10 @@
+             />
+             <div
+                 className={cn(
+-                    'fixed inset-y-0 z-10 hidden h-svh w-(--sidebar-width) transition-[left,right,width] duration-200 ease-linear md:flex',
++                    // h-[var(--app-shell-h,100svh)] sizes the sidebar to the content area
++                    // (viewport minus the usage status bar), so its footer sits above the
++                    // bar instead of behind it; top-0 (not inset-y-0) anchors from the top.
++                    'fixed top-0 z-10 hidden h-[var(--app-shell-h,100svh)] w-(--sidebar-width) transition-[left,right,width] duration-200 ease-linear md:flex',
+                     side === 'left'
+                         ? 'left-0 group-data-[collapsible=offcanvas]:left-[calc(var(--sidebar-width)*-1)]'
+                         : 'right-0 group-data-[collapsible=offcanvas]:right-[calc(var(--sidebar-width)*-1)]',

@@ -3,6 +3,20 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.13.1] - 2026-12-29
+### Fixed
+- The sidebar no longer runs behind the usage status bar. The desktop sidebar is
+  a `fixed` element anchored to the viewport (`inset-y-0 h-svh`), so once the bar
+  (v0.10.0, `h-7`) was added it overlapped the sidebar's bottom row — the
+  `admin@pentagi.com` email and the collapse/settings buttons were covered. Sized
+  the sidebar to the shell height instead (`top-0 h-[var(--app-shell-h,100svh)]`,
+  which already subtracts the bar), so the sidebar footer sits above the bar.
+  (core/patches/0017-sidebar-status-bar-height.patch.) Frontend-only, one class
+  change + comment. Verified: typecheck + lint + prettier clean; built + deployed
+  `ronin:internal` (upstream bfe9bf15), the sidebar chunk carries the new class,
+  the CSS rule `height:var(--app-shell-h,100svh)` is generated, no full-viewport
+  `fixed inset-y-0 … height:100svh` sidebar rule remains, container healthy.
+
 ## [0.13.0] - 2026-12-29
 ### Added
 - Cost-ceiling warning on the usage status bar: the **Current session** cost now
