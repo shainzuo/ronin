@@ -1,0 +1,144 @@
+# Ronin toolbox: the terminal sandbox image PentAGI launches for agent tool calls.
+# Ronin-owned build on Kali (not a wrapper around ghcr.io/usestrix/strix-sandbox):
+# same web/API/SAST toolchain Strix ships, but no Strix entrypoint, no Caido
+# proxy hijack, no third-party image redistribution.
+#
+# The image is a plain Kali with the tools on PATH; PentAGI execs commands into
+# it directly, so there is no entrypoint and no long-running process.
+ARG KALI_IMAGE=vxcontrol/kali-linux:latest
+FROM ${KALI_IMAGE}
+
+USER root
+
+# --- apt: distro + Debian-packaged security tools -------------------------
+# Kali rolling already carries most of these; install the rest and keep the
+# list explicit so the image is reproducible across Kali snapshots.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl wget git jq unzip \
+    python3 python3-pip python3-venv \
+    nmap whois dnsutils openssl \
+    sqlmap nikto whatweb wpscan \
+    gobuster feroxbuster dirb wfuzz \
+    hydra john hashcat \
+    smbclient ldap-utils snmp \
+    sslscan testssl.sh \
+    chromium \
+    mitmproxy \
+    seclists \
+    wordlists \
+    && rm -rf /var/lib/apt/lists/*
+
+# --- Go-based tools (ProjectDiscovery + friends) --------------------------
+# Installed to /usr/local/bin so they are on PATH for every exec.
+#
+# The Go module + build caches are mounted as BuildKit cache mounts so a
+# failed/retried build resumes from what is already downloaded instead of
+# starting over. Requires BuildKit (Docker Desktop default).
+ENV GOBIN=/usr/local/bin
+ENV GOMODCACHE=/go/pkg/mod
+ENV GOCACHE=/go/cache
+
+# One tool per RUN so a single broken module only retries that one tool.
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/go/cache \
+    go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/go/cache \
+    go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/go/cache \
+    go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/go/cache \
+    go install -v github.com/projectdiscovery/katana/cmd/katana@latest
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/go/cache \
+    go install -v github.com/projectdiscovery/naabu/v2/cmd/naabu@latest
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/go/cache \
+    go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@latest
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/go/cache \
+    go install -v github.com/ffuf/ffuf/v2@latest
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/go/cache \
+    go install -v github.com/hahwul/dalfox/v2@latest
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/go/cache \
+    go install -v github.com/owasp-amass/amass/v4/...@latest
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/go/cache \
+    go install -v github.com/projectdiscovery/interactsh/cmd/interactsh-client@latest
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/go/cache \
+    go install -v github.com/projectdiscovery/cvemap/cmd/vulnx@latest
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/go/cache \
+    go install -v github.com/zricethezav/gitleaks/v8@latest
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/go/cache \
+    go install -v github.com/aquasecurity/trivy/cmd/trivy@latest
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/go/cache \
+    go install -v golang.org/x/vuln/cmd/govulncheck@latest
+
+# git-dumper is a Python tool (not a Go package) -- install from PyPI.
+RUN pip3 install --no-cache-dir --break-system-packages git-dumper
+
+# trufflehog's go.mod has replace directives, so `go install @latest` refuses
+# it -- install the release tarball instead (arch-matched).
+RUN ARCH="$(dpkg --print-architecture)" \
+    && case "$ARCH" in amd64) TH=amd64 ;; arm64) TH=arm64 ;; *) echo "unsupported arch $ARCH"; exit 1 ;; esac \
+    && curl -fsSL -o /tmp/trufflehog.tar.gz "https://github.com/trufflesecurity/trufflehog/releases/latest/download/trufflehog_3.101.0_linux_${TH}.tar.gz" \
+    && tar -xzf /tmp/trufflehog.tar.gz -C /usr/local/bin trufflehog \
+    && chmod +x /usr/local/bin/trufflehog \
+    && rm -f /tmp/trufflehog.tar.gz \
+    && /usr/local/bin/trufflehog --version
+
+# opengrep is not a Go module (it is OCaml) -- install the release binary.
+# Fetch the arch matching the build platform.
+RUN ARCH="$(dpkg --print-architecture)" \
+    && case "$ARCH" in amd64) OG=opengrep_linux_x86 ;; arm64) OG=opengrep_linux_aarch64 ;; *) echo "unsupported arch $ARCH"; exit 1 ;; esac \
+    && curl -fsSL -o /usr/local/bin/opengrep "https://github.com/opengrep/opengrep/releases/latest/download/${OG}" \
+    && chmod +x /usr/local/bin/opengrep \
+    && /usr/local/bin/opengrep --version
+
+# --- Python tools ---------------------------------------------------------
+# jwt_tool and sqlmapapi are not on PyPI -- jwt_tool is a git clone,
+# sqlmapapi ships with the sqlmap apt package (already installed above).
+RUN pip3 install --no-cache-dir --break-system-packages \
+    bandit \
+    semgrep \
+    arjun \
+    wafw00f \
+    commix \
+    xsstrike \
+    git-dumper
+
+# jwt_tool: clone the repo + install its requirements, expose as `jwt_tool`.
+RUN git clone --depth 1 https://github.com/ticarpi/jwt_tool /opt/jwt_tool \
+    && pip3 install --no-cache-dir --break-system-packages -r /opt/jwt_tool/requirements.txt \
+    && printf '#!/bin/sh\nexec python3 /opt/jwt_tool/jwt_tool.py "$@"\n' > /usr/local/bin/jwt_tool \
+    && chmod +x /usr/local/bin/jwt_tool
+
+# --- Nuclei templates + opengrep rules -----------------------------------
+RUN nuclei -update-templates -silent || true
+RUN mkdir -p /opt/opengrep-rules \
+    && git clone --depth 1 https://github.com/opengrep/opengrep-rules /opt/opengrep-rules || true
+
+# --- Wordlists ------------------------------------------------------------
+RUN ln -sf /usr/share/seclists /opt/seclists 2>/dev/null || true
+
+# --- Non-root runtime user ------------------------------------------------
+# PentAGI execs as the container user; keep a writable home for tool caches.
+RUN useradd -m -u 1000 pentester 2>/dev/null || true \
+    && mkdir -p /workspace && chown -R pentester:pentester /workspace
+USER pentester
+WORKDIR /workspace
+
+# Provenance labels (same convention as Dockerfile.overlay).
+ARG REPO_SHA=unknown
+ARG BUILD_DATE=unknown
+LABEL com.ronin.toolbox="true" \
+    com.ronin.repo_sha="${REPO_SHA}" \
+    com.ronin.build_date="${BUILD_DATE}"

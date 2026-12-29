@@ -53,6 +53,13 @@ PGPW="$(docker inspect pgvector --format '{{range .Config.Env}}{{println .}}{{en
   echo "PENTAGI_POSTGRES_DB=pentagidb"
   echo "PENTAGI_POSTGRES_PASSWORD=${PGPW}"
   echo "PENTAGI_IMAGE=${IMAGE}"
+  # Optional: swap the terminal/pentest sandbox to the Ronin-owned toolbox image.
+  # Set TOOLBOX_IMAGE=ronin-toolbox:latest (or any ref) to enable.
+  if [ -n "${TOOLBOX_IMAGE:-}" ]; then
+    docker image inspect "$TOOLBOX_IMAGE" >/dev/null 2>&1 || { echo "toolbox image $TOOLBOX_IMAGE not found -- build it first (scripts/build-toolbox.sh)"; exit 1; }
+    echo "DOCKER_DEFAULT_IMAGE_FOR_PENTEST=${TOOLBOX_IMAGE}"
+    echo "DOCKER_IMAGE_SELECTION_MODE=fixed"
+  fi
 } >> "$REND"
 
 ( cd "$COMPOSE_DIR" && docker compose --env-file "$REND" up -d --force-recreate --no-deps pentagi )
