@@ -1,0 +1,111 @@
+diff --git a/docker-compose-mcp.yml b/docker-compose-mcp.yml
+new file mode 100644
+index 0000000..66ff10c
+--- /dev/null
++++ b/docker-compose-mcp.yml
+@@ -0,0 +1,56 @@
++# Ronin MCP companion services — portable web-hacking tools exposed to the agents
++# over MCP. Cross-OS by design: reboot persistence is `restart: unless-stopped`
++# (the Docker daemon restarts these when it starts on boot — macOS, Linux, Windows),
++# and each image carries its own runtime, so there is no host Node / nvm dependency.
++#
++#   docker compose -f docker-compose.yml -f docker-compose-mcp.yml up -d
++#
++# Services here join the base stack's `pentagi-network`, so the pentagi container
++# reaches them by service name (e.g. http://playwright-mcp:8931/mcp). That is a
++# private (container) address, so the backend needs MCP_ALLOW_PRIVATE_EGRESS=true.
++# Register each tool in Settings -> MCP Servers (the presets prefill these URLs).
++
++services:
++  playwright-mcp:
++    image: mcr.microsoft.com/playwright/mcp:latest
++    container_name: ronin-playwright-mcp
++    restart: unless-stopped
++    init: true
++    shm_size: "1gb"
++    # Image entrypoint is `node /app/cli.js --headless --browser chromium --no-sandbox`;
++    # these append the Streamable-HTTP server flags. --allowed-hosts admits the
++    # service-name Host so the MCP DNS-rebinding check passes.
++    command:
++      - --port=8931
++      - --host=0.0.0.0
++      - --allowed-hosts=playwright-mcp:8931
++    networks:
++      - pentagi-network
++
++  # Burp Suite is the one companion that cannot be a plain container everywhere:
++  # its MCP server only accepts localhost connections. On LINUX, a host-network
++  # container shares the host loopback and so reaches Burp as localhost — uncomment
++  # the block below (Linux only; Docker Desktop on macOS/Windows cannot reach the
++  # host's 127.0.0.1, so there run mcp/host-bridge/burp-bridge.sh on the host and
++  # point the Burp preset at http://host.docker.internal:9879/mcp).
++  #
++  # burp-bridge:
++  #   image: node:22-bookworm-slim
++  #   container_name: ronin-burp-bridge
++  #   restart: unless-stopped
++  #   network_mode: host   # Linux only — shares host net so Burp sees localhost
++  #   command:
++  #     - npx
++  #     - -y
++  #     - supergateway
++  #     - --sse=http://127.0.0.1:9876/
++  #     - --outputTransport=streamableHttp
++  #     - --host=127.0.0.1
++  #     - --port=9879
++  #     - --streamableHttpPath=/mcp
++  #     - --cors=http://host.docker.internal:9879
++
++networks:
++  pentagi-network:
++    external: true
++    name: pentagi-network
+diff --git a/frontend/src/pages/settings/settings-mcp.tsx b/frontend/src/pages/settings/settings-mcp.tsx
+index 84bd3a0..2c21123 100644
+--- a/frontend/src/pages/settings/settings-mcp.tsx
++++ b/frontend/src/pages/settings/settings-mcp.tsx
+@@ -72,30 +72,33 @@ interface McpPreset {
+     note: string;
+ }
+ 
+-// host.docker.internal resolves to a private host address, so the backend refuses the egress
+-// unless MCP_ALLOW_PRIVATE_EGRESS=true. Burp and ZAP additionally speak the legacy HTTP+SSE
+-// transport, which Ronin does not; a host-side bridge re-exposes them as Streamable HTTP.
+-const EGRESS_NOTE = 'Over host.docker.internal → set MCP_ALLOW_PRIVATE_EGRESS=true on the backend.';
++// A container or host address is private, so the backend refuses the egress unless
++// MCP_ALLOW_PRIVATE_EGRESS=true. The bundled companions run via docker-compose-mcp.yml
++// (Playwright) or a host-side bridge (Burp/ZAP, which are localhost-only and speak the
++// legacy HTTP+SSE transport that Ronin does not); point the URL at the bridge, not the tool.
++const EGRESS_NOTE = 'Reached over a private/container address → set MCP_ALLOW_PRIVATE_EGRESS=true on the backend.';
+ const BRIDGE_NOTE =
+-    'Legacy HTTP+SSE server → front it with a host-side SSE→Streamable-HTTP bridge, then set MCP_ALLOW_PRIVATE_EGRESS=true.';
++    'Localhost-only + legacy HTTP+SSE → run the host-side SSE→Streamable-HTTP bridge (mcp/host-bridge in the Ronin repo) and point this URL at the bridge, not the tool. Needs MCP_ALLOW_PRIVATE_EGRESS=true.';
++const COMPOSE_NOTE =
++    'Ships as a Docker Compose service (docker-compose-mcp.yml), reached container-to-container by name. Needs MCP_ALLOW_PRIVATE_EGRESS=true.';
+ 
+ const MCP_PRESETS: McpPreset[] = [
+     {
+-        description: 'Headless-browser driver — navigate, click, fill, screenshot. Run `npx @playwright/mcp@latest --port 8931` on the host.',
+-        form: { headers: [], name: 'playwright', transport: 'http', url: 'http://host.docker.internal:8931/mcp' },
++        description: 'Headless-browser driver — navigate, click, fill, screenshot. Runs as the bundled `playwright-mcp` Compose service (docker-compose-mcp.yml).',
++        form: { headers: [], name: 'playwright', transport: 'http', url: 'http://playwright-mcp:8931/mcp' },
+         id: 'playwright',
+         label: 'Playwright MCP (browser automation)',
+-        note: EGRESS_NOTE,
++        note: COMPOSE_NOTE,
+     },
+     {
+-        description: 'Burp Suite Professional via its MCP extension — proxy history, Repeater, Intruder, scanner issues.',
+-        form: { headers: [], name: 'burp', transport: 'http', url: 'http://host.docker.internal:9876/mcp' },
++        description: 'Burp Suite Professional via its MCP extension — proxy history, Repeater, Intruder, scanner issues. Burp is localhost-only, so a host-side bridge republishes it on 9879.',
++        form: { headers: [], name: 'burp', transport: 'http', url: 'http://host.docker.internal:9879/mcp' },
+         id: 'burp',
+         label: 'Burp Suite MCP',
+         note: BRIDGE_NOTE,
+     },
+     {
+-        description: 'OWASP ZAP via its MCP add-on — spider, active scan, alerts.',
++        description: 'OWASP ZAP via its MCP add-on — spider, active scan, alerts. Run ZAP plus a ZAP-MCP server, bridged to Streamable HTTP if it speaks legacy SSE.',
+         form: { headers: [], name: 'zap', transport: 'http', url: 'http://host.docker.internal:9877/mcp' },
+         id: 'zap',
+         label: 'OWASP ZAP MCP',

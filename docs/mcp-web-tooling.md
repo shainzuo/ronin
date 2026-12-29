@@ -4,6 +4,8 @@ Ronin's agents can call external tools exposed over the Model Context Protocol (
 
 This is enablement, not an engine change: everything here is configuration against the client Ronin already runs.
 
+> **Productized setup (v0.12.0+):** the recommended, cross-OS way to run the bundled companions is now [`mcp/README.md`](../mcp/README.md) — Playwright (and other headless tools) as a `restart: unless-stopped` Docker Compose service in [`docker-compose-mcp.yml`](../mcp/README.md) (no host Node/nvm), and the Burp bridge via [`mcp/host-bridge/`](../mcp/host-bridge/). The Settings → MCP Servers presets prefill the matching URLs (`http://playwright-mcp:8931/mcp`, `http://host.docker.internal:9879/mcp`). The sections below remain the transport/egress reference.
+
 ## How Ronin consumes an MCP server
 
 1. Turn the client on: `MCP_ENABLED=true`.

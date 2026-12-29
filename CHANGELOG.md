@@ -3,6 +3,36 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.12.0] - 2026-12-29
+### Added
+- Portable, cross-OS MCP companion servers for the web-hacking tooling
+  (core/patches/0016-mcp-companions.patch + repo `mcp/`). **Why:** the earlier
+  reboot-persistence for the Playwright/Burp bridges was a macOS-only launchd
+  setup with a Node path pinned to one nvm version — it would break on Linux or
+  Windows installs and on any Node change. This replaces it with a mechanism
+  that is identical on every OS Docker supports and carries no host Node/nvm
+  dependency.
+  - New `docker-compose-mcp.yml` overlay (shipped in the upstream tree via the
+    patch) runs **Playwright MCP** as a `restart: unless-stopped` service on the
+    stack's `pentagi-network`; the image carries its own Node + browsers.
+    `docker compose -f docker-compose.yml -f docker-compose-mcp.yml up -d`.
+    Reboot persistence comes from the restart policy (Docker starts it on boot).
+    pentagi reaches it container-to-container at `http://playwright-mcp:8931/mcp`
+    (private address → needs `MCP_ALLOW_PRIVATE_EGRESS=true`). The file also
+    carries a commented Linux `burp-bridge` service (`network_mode: host`).
+  - `mcp/` (repo): operator runbook (`mcp/README.md`) and the host-side Burp
+    bridge for macOS/Windows (`mcp/host-bridge/burp-bridge.sh` — locates any
+    installed Node generically, no pinned nvm version; plus a launchd template).
+    Burp is the one companion that must stay host-pinned on Mac/Win because its
+    MCP server is localhost-only.
+  - **Fixed the preset URLs** in Settings → MCP Servers (settings-mcp.tsx): the
+    Burp preset pointed at Burp's own port (9876) instead of the bridge (9879),
+    and Playwright now points at the `playwright-mcp` Compose service; preset
+    notes updated to match. Frontend compiles; no backend/schema/DB change —
+    goose stays at the pin (20260722). Built + deployed `ronin:internal`
+    (served bundle carries the corrected preset URLs) on 2026-12-29. Brand
+    stays Ronin.
+
 ## [0.11.3] - 2026-12-29
 ### Fixed
 - Main-area pages could not scroll (same class of bug as 0012, reported on the

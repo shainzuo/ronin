@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Ronin — macOS LaunchAgent template for the Burp MCP host bridge.
+     Install:
+       mkdir -p ~/.ronin/mcp/logs
+       cp mcp/host-bridge/burp-bridge.sh ~/.ronin/mcp/ && chmod +x ~/.ronin/mcp/burp-bridge.sh
+       sed "s#__HOME__#$HOME#g" mcp/host-bridge/com.ronin.mcp-bridge-burp.plist \
+         > ~/Library/LaunchAgents/com.ronin.mcp-bridge-burp.plist
+       launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ronin.mcp-bridge-burp.plist
+     Stop:  launchctl bootout gui/$(id -u)/com.ronin.mcp-bridge-burp -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.ronin.mcp-bridge-burp</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>__HOME__/.ronin/mcp/burp-bridge.sh</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>__HOME__/.ronin/mcp/logs/burp-bridge.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/.ronin/mcp/logs/burp-bridge.err.log</string>
+</dict>
+</plist>
