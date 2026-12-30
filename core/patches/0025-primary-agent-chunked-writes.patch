@@ -1,0 +1,39 @@
+diff --git a/backend/pkg/providers/provider.go b/backend/pkg/providers/provider.go
+index 68f3f05..543f4fa 100644
+--- a/backend/pkg/providers/provider.go
++++ b/backend/pkg/providers/provider.go
+@@ -696,6 +696,7 @@ func (fp *flowProvider) PrepareAgentChain(ctx context.Context, taskID, subtaskID
+ 		"AdviceToolName":          tools.AdviceToolName,
+ 		"MemoristToolName":        tools.MemoristToolName,
+ 		"MaintenanceToolName":     tools.MaintenanceToolName,
++		"FileToolName":            tools.FileToolName,
+ 		"SummarizationToolName":   cast.SummarizationToolName,
+ 		"SummarizedContentPrefix": strings.ReplaceAll(csum.SummarizedContentPrefix, "\n", "\\n"),
+ 		"AskUserToolName":         tools.AskUserToolName,
+diff --git a/backend/pkg/templates/prompts/primary_agent.tmpl b/backend/pkg/templates/prompts/primary_agent.tmpl
+index a625df0..27f24dd 100644
+--- a/backend/pkg/templates/prompts/primary_agent.tmpl
++++ b/backend/pkg/templates/prompts/primary_agent.tmpl
+@@ -40,6 +40,10 @@ When writing the closing entry of `{{.FinalyToolName}}`, translate the relevant
+ - PRIORITIZE minimally invasive tools before more intensive operations
+ </tool_usage_rules>
+ 
++<large_files>
++A single tool call cannot carry very large content — it truncates mid-emission and the call fails (stop reason 'length'). For any file larger than ~8 KB, use `{{.FileToolName}}` `write_file` for the first ~8 KB chunk, then `append_file` each following ~8 KB chunk across separate calls. Never pass more than 24 KB of `content` in one call. This applies whether you write the file directly or ask a specialist to; never emit an entire large file or report in one call.
++</large_files>
++
+ ## MEMORY SYSTEM INTEGRATION
+ 
+ <memory_protocol>
+diff --git a/backend/pkg/templates/templates.go b/backend/pkg/templates/templates.go
+index 0397d89..1e2a228 100644
+--- a/backend/pkg/templates/templates.go
++++ b/backend/pkg/templates/templates.go
+@@ -79,6 +79,7 @@ var PromptVariables = map[PromptType][]string{
+ 		"AdviceToolName",
+ 		"MemoristToolName",
+ 		"MaintenanceToolName",
++		"FileToolName",
+ 		"SummarizationToolName",
+ 		"SummarizedContentPrefix",
+ 		"AskUserToolName",

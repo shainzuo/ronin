@@ -1,0 +1,59 @@
+diff --git a/backend/pkg/providers/performer.go b/backend/pkg/providers/performer.go
+index 9631871..fa06924 100644
+--- a/backend/pkg/providers/performer.go
++++ b/backend/pkg/providers/performer.go
+@@ -54,6 +54,25 @@ var ErrAgentModelCall = errors.New("agent model call failed")
+ // no model response was attempted, and the run must not fall back and continue.
+ var ErrCostLimitExceeded = errors.New("flow cost limit exceeded")
+ 
++// errResponseTruncated marks a model response that came back with nothing usable
++// because the model ran out of output tokens (stop reason "length"). The usual
++// cause is a single tool call (a large write_file/append_file content) that cannot
++// fit the output budget and is cut off mid-JSON. Retrying the identical request
++// cannot help, so the retry loop appends a corrective hint telling the model to
++// split the write into chunks instead of blind-retrying.
++var errResponseTruncated = errors.New("model response truncated")
++
++// truncatedRetryHint is injected as a human turn before a retry after a
++// length-stop with no usable content or tool call. It steers the model away from
++// the single oversized tool call that exhausts its output budget, and toward the
++// chunked write_file + append_file pattern the file tool already supports.
++const truncatedRetryHint = "Your previous response was cut off because it ran out of output tokens (stop reason 'length'), " +
++	"so it contained no usable content or tool call. This is almost always one tool call carrying too much " +
++	"content — a very large write_file (or append_file) `content` value that cannot fit the output budget. " +
++	"Do NOT retry the same oversized call. Instead split the write into chunks: write_file the first ~8 KB, " +
++	"then append_file each following ~8 KB chunk across separate calls. Never pass more than 24 KB of content " +
++	"in one call."
++
+ type callResult struct {
+ 	streamID  int64
+ 	funcCalls []llms.ToolCall
+@@ -571,7 +590,11 @@ func (fp *flowProvider) callWithRetries(
+ 
+ 		result.content = strings.Join(parts, "\n")
+ 		if strings.Trim(result.content, "' \"\n\r\t") == "" && len(result.funcCalls) == 0 {
+-			return fmt.Errorf("no content and tool calls in response: stop reason '%s'", stopReason)
++			err := fmt.Errorf("no content and tool calls in response: stop reason '%s'", stopReason)
++			if stopReason == "length" {
++				err = fmt.Errorf("%w: %w", errResponseTruncated, err)
++			}
++			return err
+ 		}
+ 
+ 		return nil
+@@ -656,6 +679,15 @@ func (fp *flowProvider) callWithRetries(
+ 				return nil, fmt.Errorf("context canceled while waiting for retry: %w", ctxErr)
+ 			}
+ 
++			// A length-stop with no usable response is not a transient failure: the
++			// model tried to emit more than its output budget allows (typically one huge
++			// write_file payload). Retrying the identical request would truncate the
++			// same way, so steer the model to chunk the write before the next attempt.
++			if errors.Is(err, errResponseTruncated) {
++				chain = append(chain, llms.TextParts(llms.ChatMessageTypeHuman, truncatedRetryHint))
++				logger.WithField("retry_iteration", idx).Warn("response truncated (stop reason length): appending chunked-write hint before retry")
++			}
++
+ 			logger.WithFields(logrus.Fields{
+ 				"retry_iteration": idx,
+ 				"error":           err.Error()[:min(200, len(err.Error()))],

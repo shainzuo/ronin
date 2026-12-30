@@ -3,6 +3,30 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.18.1] - 2026-12-30
+### Fixed
+- A `stop reason 'length'` with no usable content or tool call no longer spins
+  the agent chain through three identical retries and the reflector recursion
+  guard. **Why:** the common cause is a single tool call carrying too much
+  content (a ~42 KB `write_file` payload cut off mid-JSON) — retrying the
+  identical request truncates the same way every time (flow 7, subtask 278).
+  Raising `max_tokens` only moves the ceiling (the v0.2.0 lesson).
+  - core/patches/0026-truncation-retry-feedback.patch: the "no content and tool
+    calls in response: stop reason 'length'" error is wrapped in a new
+    `errResponseTruncated` sentinel; when the retry loop sees it, it appends a
+    human turn telling the model the response was cut off and to split the write
+    into chunks (`write_file` first ~8 KB, then `append_file` ~8 KB per call,
+    never > 24 KB per call) before the next attempt.
+  - core/patches/0025-primary-agent-chunked-writes.patch: the chunked-write
+    guidance previously existed only in the coder/pentester prompts; the
+    primary_agent prompt (the agent that actually attempted the oversized write
+    in flow 7) now carries the same `<large_files>` guidance, with `FileToolName`
+    added to its prompt data map and `PromptVariables` allow-list.
+  - No migration, no schema change. Verified: backend builds; `pkg/providers` and
+    `pkg/templates` tests green (the `templates/validator` `RecordFindingToolName`
+    failure is pre-existing — it fails identically on the baseline without these
+    patches); both patches apply cleanly to the pinned upstream.
+
 ## [0.17.1] - 2026-12-29
 ### Fixed
 - Agents are now actually prompted to use `record_finding`, and the Settings →
