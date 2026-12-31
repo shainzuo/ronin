@@ -1,0 +1,158 @@
+diff --git a/frontend/src/features/flows/agents/flow-agents-rail.tsx b/frontend/src/features/flows/agents/flow-agents-rail.tsx
+new file mode 100644
+index 0000000..3714ea3
+--- /dev/null
++++ b/frontend/src/features/flows/agents/flow-agents-rail.tsx
+@@ -0,0 +1,132 @@
++import { ChevronDown, ChevronRight } from 'lucide-react';
++import { useEffect, useMemo, useState } from 'react';
++
++import { StatusType } from '@/graphql/types';
++import { cn } from '@/lib/utils';
++import { formatDuration, formatName } from '@/lib/utils/format';
++import { useFlow } from '@/providers/flow-provider';
++
++import FlowTaskStatusIcon from '../tasks/flow-task-status-icon';
++import FlowAgentIcon from './flow-agent-icon';
++
++const TICK_MS = 1000;
++
++const pickActive = <T extends { status: StatusType }>(items: T[]): T | undefined =>
++    items.find((item) => item.status === StatusType.Running) ??
++    items.find((item) => item.status === StatusType.Waiting);
++
++function FlowAgentsRail() {
++    const { flowData, flowStatus } = useFlow();
++
++    const tasks = useMemo(() => flowData?.tasks ?? [], [flowData?.tasks]);
++    const agentLogs = useMemo(() => flowData?.agentLogs ?? [], [flowData?.agentLogs]);
++
++    const activeTask = useMemo(() => pickActive(tasks), [tasks]);
++    const activeSubtask = useMemo(() => pickActive(activeTask?.subtasks ?? []), [activeTask]);
++
++    // An agent log is written when a delegation completes, so the latest one in
++    // scope is the agent that acted most recently, not necessarily one running now.
++    const lastAgentLog = useMemo(() => {
++        if (agentLogs.length === 0) {
++            return undefined;
++        }
++
++        const scoped = activeSubtask
++            ? agentLogs.filter((log) => log.subtaskId === activeSubtask.id)
++            : activeTask
++              ? agentLogs.filter((log) => log.taskId === activeTask.id)
++              : [];
++        const pool = scoped.length > 0 ? scoped : agentLogs;
++
++        return pool[pool.length - 1];
++    }, [agentLogs, activeTask, activeSubtask]);
++
++    const isRunning = flowStatus === StatusType.Running;
++
++    const [now, setNow] = useState(() => Date.now());
++    const [collapsed, setCollapsed] = useState(false);
++
++    useEffect(() => {
++        if (!isRunning) {
++            return;
++        }
++
++        const interval = setInterval(() => setNow(Date.now()), TICK_MS);
++
++        return () => clearInterval(interval);
++    }, [isRunning]);
++
++    if (tasks.length === 0 && agentLogs.length === 0) {
++        return null;
++    }
++
++    const doneCount = tasks.filter((task) => task.status === StatusType.Finished).length;
++    const elapsedSeconds =
++        isRunning && lastAgentLog ? Math.max(0, (now - new Date(lastAgentLog.createdAt).getTime()) / 1000) : null;
++
++    return (
++        <div className="bg-muted/40 mb-3 rounded-lg border p-2 text-xs">
++            <button
++                className="flex w-full items-center gap-2"
++                onClick={() => setCollapsed((value) => !value)}
++                type="button"
++            >
++                {collapsed ? <ChevronRight className="size-3.5" /> : <ChevronDown className="size-3.5" />}
++                <FlowTaskStatusIcon status={flowStatus} />
++                <span className="text-foreground font-medium">{flowStatus ? formatName(flowStatus) : 'Flow'}</span>
++                <span className="text-muted-foreground/60">
++                    {doneCount}/{tasks.length} tasks
++                </span>
++                {elapsedSeconds !== null && (
++                    <span
++                        className="text-muted-foreground/60 ml-auto font-mono tabular-nums"
++                        title="Since last agent activity"
++                    >
++                        {formatDuration(elapsedSeconds)}
++                    </span>
++                )}
++            </button>
++
++            {!collapsed && (activeTask || lastAgentLog) && (
++                <div className="mt-2 flex flex-col gap-1.5 pl-1.5">
++                    {activeTask && (
++                        <div className="flex items-center gap-1.5">
++                            <FlowTaskStatusIcon
++                                className="size-3.5"
++                                status={activeTask.status}
++                            />
++                            <span className="text-foreground/90 truncate">{activeTask.title}</span>
++                        </div>
++                    )}
++                    {activeSubtask && (
++                        <div className="flex items-center gap-1.5 pl-4">
++                            <FlowTaskStatusIcon
++                                className="size-3.5"
++                                status={activeSubtask.status}
++                            />
++                            <span className="text-muted-foreground truncate">{activeSubtask.title}</span>
++                        </div>
++                    )}
++                    {lastAgentLog && (
++                        <div className={cn('text-muted-foreground flex items-center gap-1', activeSubtask && 'pl-4')}>
++                            <FlowAgentIcon
++                                className="text-muted-foreground"
++                                tooltip={formatName(lastAgentLog.initiator)}
++                                type={lastAgentLog.initiator}
++                            />
++                            <span className="text-muted-foreground/50">→</span>
++                            <FlowAgentIcon
++                                className="text-muted-foreground"
++                                tooltip={formatName(lastAgentLog.executor)}
++                                type={lastAgentLog.executor}
++                            />
++                            <span className="text-muted-foreground/60 ml-1">{formatName(lastAgentLog.executor)}</span>
++                        </div>
++                    )}
++                </div>
++            )}
++        </div>
++    );
++}
++
++export default FlowAgentsRail;
+diff --git a/frontend/src/features/flows/agents/flow-agents.tsx b/frontend/src/features/flows/agents/flow-agents.tsx
+index 9823cff..5b6c3ec 100644
+--- a/frontend/src/features/flows/agents/flow-agents.tsx
++++ b/frontend/src/features/flows/agents/flow-agents.tsx
+@@ -14,6 +14,7 @@ import { useFlow } from '@/providers/flow-provider';
+ 
+ import FlowTasksDropdown from '../flow-tasks-dropdown';
+ import FlowAgent from './flow-agent';
++import FlowAgentsRail from './flow-agents-rail';
+ 
+ const searchFormSchema = z.object({
+     filter: z
+@@ -137,6 +138,7 @@ function FlowAgents() {
+     return (
+         <div className="flex h-full flex-col">
+             <div className="bg-background sticky top-0 z-10 pb-4">
++                <FlowAgentsRail />
+                 <Form {...form}>
+                     <div className="flex gap-2 p-px">
+                         <FormField

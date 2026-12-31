@@ -3,6 +3,32 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.19.0] - 2026-12-31
+### Added
+- **Subagents rail** — a live activity rail at the top of the flow's **Agents**
+  tab that makes the multi-agent work visible at a glance
+  (core/patches/0027-subagents-rail.patch). **Why:** the Agents tab was a flat,
+  searchable log of completed delegations, so an operator could not tell at a
+  glance what the flow is doing *now* — which task and subtask are active and
+  which specialist acted last.
+  - Frontend only. A new `features/flows/agents/flow-agents-rail.tsx`, mounted in
+    the Agents panel's sticky header above the search box, renders: the flow
+    status (reusing `flow-task-status-icon`), a `done/total` task count, a live
+    "since last agent activity" elapsed clock (ticks every 1s only while the flow
+    is `running`), and the active chain — the running-or-waiting task, its
+    running-or-waiting subtask, and the most recent agent delegation
+    (`initiator → executor`, reusing `flow-agent-icon`). Collapsible.
+  - Reuses data the flow already loads (`flowData.tasks`, `agentLogs`,
+    `flowStatus` from the flow provider) — **no new query, no backend change, no
+    schema change, no migration** (goose stays == pin 20260723). Clean-room
+    generic UI pattern (an activity/status rail); no CSI/CAI assets, branding, or
+    source.
+  - Honest semantics: an agent log is written when a delegation *completes*, so
+    the rail labels the agent row as the most recent activity and derives live
+    status from the authoritative task/subtask `status`, not from the log.
+  - Verified: frontend typecheck + eslint + prettier clean; built + deployed
+    `ronin:internal`; the rail's marker string is present in the served bundle.
+
 ## [0.18.1] - 2026-12-30
 ### Fixed
 - A `stop reason 'length'` with no usable content or tool call no longer spins
