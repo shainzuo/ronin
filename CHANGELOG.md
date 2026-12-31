@@ -3,6 +3,41 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.20.0] - 2026-12-31
+### Added
+- **Guided Pentest wizard** — a scoped, consented, runtime-aware front door to
+  starting an automation flow (core/patches/0028-guided-pentest-wizard.patch).
+  **Why:** a new flow was a single free-text box; there was no prompt to state
+  scope, rules of engagement, or an authorization attestation, and nothing told
+  the operator which capabilities this install actually has.
+  - Frontend only. A new `features/flows/guided-pentest-wizard.tsx` (a 4-step
+    dialog) reached from a **Guided setup** button on the new-flow page
+    (automation flows only): (1) objective + in-scope / out-of-scope targets,
+    (2) rules of engagement (preset constraints + free-text), (3) capabilities,
+    (4) authorization. On finish it composes a structured Markdown engagement
+    brief and prefills the flow's message box (the form is remounted via a key);
+    the operator reviews and submits normally.
+  - **Consent lives in the flow's first task** — the attestation and scope are
+    written into the composed brief, which becomes the flow's opening message.
+    No new table, **no schema change, no migration** (goose stays == pin
+    20260723).
+  - **Runtime-aware ("device-aware")** — the capabilities step lists the
+    always-present sandbox tools plus the MCP servers this install has
+    configured (read from the existing `mcpServers` query), each with its live
+    connection status; servers that are not connected are shown disabled. No new
+    query or backend change.
+  - **Honest boundary, not enforcement** — the authorization step records an
+    operator attestation (name + required confirmation) and the scope is written
+    into the brief as a boundary the agents are told to respect. It is a recorded
+    attestation, **not an access control**; blocking out-of-scope targets at the
+    tool layer (hanging off the same executor checkpoint as guardrails 0006 /
+    cost cap 0008) is a deliberate heavier follow-up, not in this patch.
+  - Clean-room generic UI pattern (a scoped-engagement setup wizard); no CSI/CAI
+    assets, branding, or source.
+  - Verified: frontend typecheck + eslint + prettier clean; built + deployed
+    `ronin:internal`; the wizard's marker strings are present in the served
+    bundle.
+
 ## [0.19.0] - 2026-12-31
 ### Added
 - **Subagents rail** — a live activity rail at the top of the flow's **Agents**
