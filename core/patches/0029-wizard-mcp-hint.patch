@@ -1,0 +1,15 @@
+diff --git a/frontend/src/features/flows/guided-pentest-wizard.tsx b/frontend/src/features/flows/guided-pentest-wizard.tsx
+index e7eec0a..1fd45d1 100644
+--- a/frontend/src/features/flows/guided-pentest-wizard.tsx
++++ b/frontend/src/features/flows/guided-pentest-wizard.tsx
+@@ -214,6 +214,10 @@ function WizardBody({ onComplete, onOpenChange }: Omit<GuidedPentestWizardProps,
+                             Capabilities this install has. The agents always have the sandbox tools; MCP servers reflect
+                             your Settings.
+                         </p>
++                        <p className="text-muted-foreground text-xs">
++                            This list is descriptive — it tells the agents what to use. To actually enable or disable a
++                            server, use Settings &rarr; MCP Servers.
++                        </p>
+                         <div className="flex flex-col gap-2">
+                             {BUILTIN_CAPABILITIES.map((cap) => (
+                                 <label

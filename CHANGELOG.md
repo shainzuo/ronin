@@ -3,6 +3,19 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.20.1] - 2026-12-31
+### Changed
+- Guided Pentest wizard: the capabilities step now carries a one-line hint that
+  the list is **descriptive** — it tells the agents what to use — and that the
+  real enable/disable control is **Settings → MCP Servers**
+  (core/patches/0029-wizard-mcp-hint.patch). **Why:** the MCP checkboxes compose
+  the brief text only; actual tool availability comes from the global, file-backed
+  MCP manager injected into every agent executor, independent of the wizard, so
+  the UI should not imply that unticking a server here disables it. Copy-only
+  change; no logic, backend, schema, or migration change (goose stays == pin
+  20260723). Verified: typecheck + eslint + prettier clean; built + deployed
+  `ronin:internal`; the hint string is present in the served bundle.
+
 ## [0.20.0] - 2026-12-31
 ### Added
 - **Guided Pentest wizard** — a scoped, consented, runtime-aware front door to
