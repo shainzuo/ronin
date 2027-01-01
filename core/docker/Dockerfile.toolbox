@@ -37,6 +37,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV GOBIN=/usr/local/bin
 ENV GOMODCACHE=/go/pkg/mod
 ENV GOCACHE=/go/cache
+# Transient network blips (unexpected EOF from proxy.golang.org) are common
+# during the big module downloads -- retry instead of failing the build.
+ENV GOFLAGS=-mod=mod
+ENV GOPROXY=https://proxy.golang.org,direct
+ENV GOSUMDB=sum.golang.org
 
 # One tool per RUN so a single broken module only retries that one tool.
 RUN --mount=type=cache,target=/go/pkg/mod \
@@ -131,8 +136,12 @@ RUN ln -sf /usr/share/seclists /opt/seclists 2>/dev/null || true
 
 # --- Non-root runtime user ------------------------------------------------
 # PentAGI execs as the container user; keep a writable home for tool caches.
+# /work is PentAGI's convention for the agent's working dir (it creates it as
+# root), so make it writable by pentester too -- otherwise tool output like
+# `nmap -oX /work/out.xml` fails with EACCES.
 RUN useradd -m -u 1000 pentester 2>/dev/null || true \
-    && mkdir -p /workspace && chown -R pentester:pentester /workspace
+    && mkdir -p /work /workspace \
+    && chown -R pentester:pentester /work /workspace
 USER pentester
 WORKDIR /workspace
 

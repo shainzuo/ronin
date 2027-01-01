@@ -3,6 +3,18 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.22.2] - 2027-01-01
+### Fixed
+- **Toolbox sandbox image: writable `/work` and retry-friendly Go module fetch**
+  (core/docker/Dockerfile.toolbox). Records a pre-existing working-tree fix to the
+  `ronin-toolbox` image: (1) create `/work` (the agent's working dir, which the server
+  creates as root) owned by the `pentester` runtime user, so tool output like
+  `nmap -oX /work/out.xml` no longer fails with `EACCES`; (2) set `GOFLAGS`/`GOPROXY`/
+  `GOSUMDB` so the many per-tool module downloads survive transient proxy blips instead
+  of failing the build. Build-system only (the separately-built toolbox image); no
+  overlay patch, backend, schema or migration. Committing it clears the `-dirty`
+  suffix on the `ronin:<version>` image tag (`git describe --dirty`).
+
 ## [0.22.1] - 2027-01-01
 ### Changed
 - **Image OCI labels de-branded** (core/docker/Dockerfile.overlay, scripts/build.sh).
