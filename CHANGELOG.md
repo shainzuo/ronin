@@ -3,6 +3,21 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.22.6] - 2027-01-02
+### Added
+- **Non-redirecting root `/favicon.ico`** (`core/patches/0038-root-favicon`). Browsers
+  auto-probe `/<site>/favicon.ico` at the root, independent of the `<link>` tags in the
+  document head. The backend's SPA static handler
+  (`registerStaticFileServer`, `pkg/server/router.go`) serves any file that exists under
+  the built frontend root and otherwise falls through to a `NoRoute` that `301`-redirects
+  to `/` — so root `/favicon.ico` returned the HTML shell, not an icon, and a browser that
+  probes the root could hold a stale/blank tab icon. Fix is frontend-only: added a
+  root-level `frontend/public/favicon.ico` (a copy of the Mempō `favicon/favicon.ico` from
+  v0.22.5), which Vite copies to `dist/favicon.ico`, so the static server now returns the
+  real icon at `/favicon.ico` with `200` and no redirect. No backend code, schema or
+  migration (goose stays at pin `20260723`); the existing `<link>`-referenced
+  `/favicon/*` set is unchanged.
+
 ## [0.22.5] - 2027-01-02
 ### Changed
 - **New Ronin logo — a kabuto / mempō samurai mask** (`core/patches/0037-ronin-kabuto-logo`),
