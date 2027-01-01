@@ -3,6 +3,32 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.21.0] - 2027-01-01
+### Added
+- **Subagents rail upgraded — parallel activity, click-through filtering, and a
+  failure pill** (core/patches/0032-subagents-rail-parallel-filter.patch, extends
+  0027). **Why:** the v0.19.0 rail collapsed a multi-agent flow to a single active
+  task/subtask, hid failures, and was read-only — an operator could not see
+  concurrent work, could not tell at a glance that a task had failed, and could not
+  jump from the rail into the matching delegation log.
+  - **Parallelism:** the rail now lists **all** currently-running tasks (and each
+    one's running subtasks), not just the first; when nothing is running it still
+    shows the single next-waiting item as before. The list caps at 4 tasks / 3
+    subtasks-per-task with a `+N more` overflow so the header stays compact.
+  - **Click-through to filter:** the active-task rows and the recent delegation's
+    executor chip are now buttons. Clicking a task sets the Agents-tab task filter
+    to that task; clicking the executor sets the search box to that agent — both
+    reuse the existing filter form (the rail calls back into the parent's
+    `form.setValue`, no new filtering logic).
+  - **Failure pill:** a red `⚠ N failed` count appears in the header whenever any
+    task status is `Failed`, so trouble is visible without opening the log.
+  - Frontend only (2 files), reuses `flowData.tasks`/`agentLogs`/`flowStatus` from
+    the flow provider — **no new query, no backend, no schema, no migration** (goose
+    stays == pin 20260723). Clean-room generic UI; no CSI/CAI assets or source.
+    Verified: `tsc -b` + eslint (`--max-warnings 0`) + prettier clean on the changed
+    files; built + deployed `ronin:internal`; the new `" failed"` and `" more"`
+    literals are present in the served flow bundle alongside the rail.
+
 ## [0.20.3] - 2027-01-01
 ### Added
 - **Findings are now actionable — send any finding to the assistant.** Each finding
