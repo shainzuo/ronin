@@ -1,0 +1,302 @@
+diff --git a/frontend/src/features/flows/findings/flow-findings.tsx b/frontend/src/features/flows/findings/flow-findings.tsx
+index aa209dd..01736b4 100644
+--- a/frontend/src/features/flows/findings/flow-findings.tsx
++++ b/frontend/src/features/flows/findings/flow-findings.tsx
+@@ -1,8 +1,15 @@
+-import { ChevronDown, ListChecks, Search, X } from 'lucide-react';
++import { Bot, ChevronDown, ListChecks, Search, X } from 'lucide-react';
+ import { useMemo, useState } from 'react';
+ 
+ import { Badge } from '@/components/ui/badge';
++import { Button } from '@/components/ui/button';
+ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
++import {
++    DropdownMenu,
++    DropdownMenuContent,
++    DropdownMenuItem,
++    DropdownMenuTrigger,
++} from '@/components/ui/dropdown-menu';
+ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
+ import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
+ import { FindingCategory, type FindingFragmentFragment, FindingSeverity, FindingStatus } from '@/graphql/types';
+@@ -45,8 +52,47 @@ const STATUS_LABELS: Record<FindingStatus, string> = {
+     [FindingStatus.Open]: 'Open',
+ };
+ 
++const ASSISTANT_PRESETS: Array<{ label: string; task: string }> = [
++    {
++        label: 'Enumerate this host',
++        task: 'Enumerate this host end to end — resolve it, map its open ports, services, endpoints and technologies — and record each confirmed item in the findings register.',
++    },
++    {
++        label: 'Run a full test',
++        task: 'Run a full security assessment against this target using the standard methodology, staying within the engagement scope, and record every confirmed finding.',
++    },
++    {
++        label: 'Investigate further',
++        task: 'Investigate this finding further: confirm or rule it out, establish its impact, and record what you conclude.',
++    },
++];
++
++function buildFindingContext(finding: FindingFragmentFragment): string {
++    const lines = [
++        "Context from this engagement's findings register:",
++        `- Category: ${CATEGORY_LABELS[finding.category]}`,
++        `- Target: ${finding.target.trim() || '(none)'}`,
++        `- Title: ${finding.title}`,
++    ];
++
++    if (finding.severity) {
++        lines.push(`- Severity: ${finding.severity}`);
++    }
++
++    if (finding.description.trim()) {
++        lines.push('', 'Description:', finding.description.trim());
++    }
++
++    if (finding.evidence.trim()) {
++        lines.push('', 'Evidence:', finding.evidence.trim());
++    }
++
++    return lines.join('\n');
++}
++
+ function FindingCard({ finding }: { finding: FindingFragmentFragment }) {
+     const [isOpen, setIsOpen] = useState(false);
++    const { seedAssistant } = useFlow();
+ 
+     return (
+         <Collapsible
+@@ -76,6 +122,44 @@ function FindingCard({ finding }: { finding: FindingFragmentFragment }) {
+                             </pre>
+                         </div>
+                     )}
++                    <div className="flex flex-wrap items-center gap-2 pt-1">
++                        <Button
++                            onClick={() => seedAssistant(buildFindingContext(finding))}
++                            size="sm"
++                            type="button"
++                            variant="secondary"
++                        >
++                            <Bot />
++                            Send to assistant
++                        </Button>
++                        <DropdownMenu>
++                            <DropdownMenuTrigger asChild>
++                                <Button
++                                    size="sm"
++                                    type="button"
++                                    variant="outline"
++                                >
++                                    Quick task
++                                    <ChevronDown />
++                                </Button>
++                            </DropdownMenuTrigger>
++                            <DropdownMenuContent align="start">
++                                {ASSISTANT_PRESETS.map((preset) => (
++                                    <DropdownMenuItem
++                                        key={preset.label}
++                                        onClick={() =>
++                                            seedAssistant(`${preset.task}\n\n${buildFindingContext(finding)}`)
++                                        }
++                                    >
++                                        {preset.label}
++                                    </DropdownMenuItem>
++                                ))}
++                            </DropdownMenuContent>
++                        </DropdownMenu>
++                        <span className="text-muted-foreground text-xs">
++                            Opens in the assistant for review — nothing runs until you send.
++                        </span>
++                    </div>
+                 </div>
+             </CollapsibleContent>
+         </Collapsible>
+diff --git a/frontend/src/features/flows/flow-form.tsx b/frontend/src/features/flows/flow-form.tsx
+index aa8591e..ba19b06 100644
+--- a/frontend/src/features/flows/flow-form.tsx
++++ b/frontend/src/features/flows/flow-form.tsx
+@@ -58,6 +58,7 @@ const formSchema = z.object({
+ 
+ export interface FlowFormProps {
+     defaultValues?: Partial<FlowFormValues>;
++    injectedMessage?: null | { nonce: number; text: string };
+     isCanceling?: boolean;
+     isDisabled?: boolean;
+     isLoading?: boolean;
+@@ -78,6 +79,7 @@ const isFocusHeld = () =>
+ 
+ export function FlowForm({
+     defaultValues,
++    injectedMessage,
+     isCanceling,
+     isDisabled,
+     isLoading,
+@@ -356,6 +358,22 @@ export function FlowForm({
+         }
+     }, [pendingTemplate, setValue]);
+ 
++    // A finding sent from the Findings tab seeds this composer. The prop carries a
++    // fresh nonce each time, so re-sending identical text still fires; text in
++    // progress is kept by appending rather than being overwritten.
++    useEffect(() => {
++        const text = injectedMessage?.text?.trim();
++
++        if (!text) {
++            return;
++        }
++
++        const current = getValues('message')?.trim() ?? '';
++
++        setValue('message', current.length > 0 ? `${current}\n\n${text}` : text, { shouldValidate: true });
++        textareaRef.current?.focus();
++    }, [injectedMessage, getValues, setValue]);
++
+     const renderTemplatePickerInner = () => (
+         <>
+             <DropdownMenuGroup className="-m-1 rounded-none p-0">
+diff --git a/frontend/src/features/flows/messages/flow-assistant-messages.tsx b/frontend/src/features/flows/messages/flow-assistant-messages.tsx
+index 22f177e..ac13395 100644
+--- a/frontend/src/features/flows/messages/flow-assistant-messages.tsx
++++ b/frontend/src/features/flows/messages/flow-assistant-messages.tsx
+@@ -260,6 +260,7 @@ function FlowAssistantMessages({ className }: FlowAssistantMessagesProps) {
+     const {
+         assistantLogs: logs,
+         assistants,
++        assistantSeed,
+         createAssistant,
+         deleteAssistant,
+         flowId,
+@@ -646,6 +647,7 @@ function FlowAssistantMessages({ className }: FlowAssistantMessagesProps) {
+                         providerName: selectedAssistant?.provider?.name ?? selectedProvider?.name ?? '',
+                         useAgents: shouldUseAgents,
+                     }}
++                    injectedMessage={assistantSeed}
+                     isCanceling={isCanceling}
+                     isDisabled={isFormDisabled || isAssistantListLoading || isAssistantListFailed}
+                     isLoading={isFormLoading}
+diff --git a/frontend/src/pages/flows/flow.tsx b/frontend/src/pages/flows/flow.tsx
+index 41cbe2b..01063ab 100644
+--- a/frontend/src/pages/flows/flow.tsx
++++ b/frontend/src/pages/flows/flow.tsx
+@@ -15,7 +15,7 @@ import {
+     Star,
+     Trash,
+ } from 'lucide-react';
+-import { startTransition, useCallback, useEffect, useOptimistic, useState } from 'react';
++import { startTransition, useCallback, useEffect, useOptimistic, useRef, useState } from 'react';
+ import { useNavigate } from 'react-router-dom';
+ import { toast } from 'sonner';
+ 
+@@ -86,6 +86,7 @@ function Flow() {
+     const navigate = useNavigate();
+ 
+     const {
++        assistantSeed,
+         flowData,
+         flowId,
+         flowLoadError,
+@@ -200,6 +201,23 @@ function Flow() {
+     const activeTabsTab = isDesktop ? sideTab : mobileAutoTab;
+     const handleTabsTabChange = isDesktop ? handleSideTabChange : handleMobileTabChange;
+ 
++    // A finding sent to the assistant brings the Assistant tab forward on mobile, where
++    // it is a tab rather than the always-visible panel it is on desktop. The seed stays
++    // set between sends, so act only when its nonce advances, not on every re-render.
++    const lastSeedNonceRef = useRef(0);
++
++    useEffect(() => {
++        if (!assistantSeed || assistantSeed.nonce === lastSeedNonceRef.current) {
++            return;
++        }
++
++        lastSeedNonceRef.current = assistantSeed.nonce;
++
++        if (!isDesktop) {
++            handleMobileTabChange('assistant');
++        }
++    }, [assistantSeed, isDesktop, handleMobileTabChange]);
++
+     if (flowLoadError) {
+         return (
+             <>
+diff --git a/frontend/src/providers/flow-provider.tsx b/frontend/src/providers/flow-provider.tsx
+index 04392db..dc60032 100644
+--- a/frontend/src/providers/flow-provider.tsx
++++ b/frontend/src/providers/flow-provider.tsx
+@@ -54,6 +54,7 @@ export const deriveFlowMissing = (
+ interface FlowContextValue {
+     assistantLogs: Array<AssistantLogFragmentFragment>;
+     assistants: Array<AssistantFragmentFragment>;
++    assistantSeed: null | { nonce: number; text: string };
+     createAssistant: (values: FlowFormValues) => Promise<boolean>;
+     deleteAssistant: (assistantId: string) => Promise<void>;
+     flowData: FlowQuery | undefined;
+@@ -66,6 +67,7 @@ interface FlowContextValue {
+     isFlowMissing: boolean;
+     isLoading: boolean;
+     refetchFlow: () => void;
++    seedAssistant: (text: string) => void;
+     selectAssistant: (assistantId: null | string) => void;
+     selectedAssistantId: null | string;
+     stopAssistant: (assistantId: string) => Promise<void>;
+@@ -156,6 +158,7 @@ export function FlowProvider({ children }: FlowProviderProps) {
+ 
+     const [selectedAssistantIds, setSelectedAssistantIds] = useState<Record<string, null | string>>({});
+     const [deletingFlowId, setDeletingFlowId] = useState<null | string>(null);
++    const [assistantSeed, setAssistantSeed] = useState<null | { nonce: number; text: string }>(null);
+ 
+     if (deletingFlowId && deletingFlowId !== flowId) {
+         setDeletingFlowId(null);
+@@ -493,6 +496,19 @@ export function FlowProvider({ children }: FlowProviderProps) {
+         selectAssistant(null);
+     }, [flowId, selectAssistant]);
+ 
++    // Seed the assistant composer with a finding sent from the Findings tab. A fresh
++    // object (incremented nonce) each call so the composer re-applies even for
++    // identical text; nothing is sent — the operator reviews and submits.
++    const seedAssistant = useCallback((text: string) => {
++        const trimmed = text.trim();
++
++        if (!trimmed) {
++            return;
++        }
++
++        setAssistantSeed((prev) => ({ nonce: (prev?.nonce ?? 0) + 1, text: trimmed }));
++    }, []);
++
+     const [putUserInput] = useMutation(PutUserInputDocument);
+     const [stopFlowMutation] = useMutation(StopFlowDocument);
+     const [createAssistantMutation] = useMutation(CreateAssistantDocument);
+@@ -734,6 +750,7 @@ export function FlowProvider({ children }: FlowProviderProps) {
+         () => ({
+             assistantLogs: assistantLogsData?.assistantLogs ?? [],
+             assistants,
++            assistantSeed,
+             createAssistant,
+             deleteAssistant,
+             flowData,
+@@ -746,6 +763,7 @@ export function FlowProvider({ children }: FlowProviderProps) {
+             isFlowMissing,
+             isLoading,
+             refetchFlow,
++            seedAssistant,
+             selectAssistant,
+             selectedAssistantId,
+             stopAssistant,
+@@ -756,6 +774,7 @@ export function FlowProvider({ children }: FlowProviderProps) {
+         }),
+         [
+             assistantLogsData?.assistantLogs,
++            assistantSeed,
+             assistants,
+             createAssistant,
+             deleteAssistant,
+@@ -769,6 +788,7 @@ export function FlowProvider({ children }: FlowProviderProps) {
+             isFlowMissing,
+             isLoading,
+             refetchFlow,
++            seedAssistant,
+             selectAssistant,
+             selectedAssistantId,
+             stopAssistant,

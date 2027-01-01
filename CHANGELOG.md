@@ -3,6 +3,31 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.20.3] - 2027-01-01
+### Added
+- **Findings are now actionable — send any finding to the assistant.** Each finding
+  card in the Findings tab gains a **Send to assistant** button and a **Quick task**
+  preset menu (Enumerate this host / Run a full test / Investigate further)
+  (core/patches/0031-findings-to-assistant.patch). **Why:** the operator needs to
+  pivot from a discovered host, service or vulnerability into a focused
+  investigation without leaving the mother flow or standing up a new flow — the
+  flow's own assistant already shares its sandbox containers, provider settings and
+  findings register, so anything the assistant confirms lands back in the same tab.
+  - Seeds the assistant composer with the finding's context (category, target,
+    title, severity, description, evidence); a preset prepends a task line. It
+    **populates and waits** — nothing is sent until the operator reviews and submits
+    (the card says so). In-progress composer text is preserved (appended, not
+    overwritten).
+  - Mechanism: a shared `assistantSeed` (nonce + text) on the flow provider; the
+    shared `FlowForm` gains an `injectedMessage` prop that mirrors its existing
+    template-injection path and focuses the input. On mobile the Assistant tab is
+    brought forward (nonce-guarded to fire once per send); on desktop the assistant
+    is an always-visible panel, so no tab switch is needed.
+  - Frontend only (5 files), **no schema, no migration** (goose stays == pin
+    20260723). Verified: typecheck + eslint (`--max-warnings 0`) + prettier clean on
+    the changed files; built + deployed `ronin:internal`; the feature's strings are
+    present in the served bundle.
+
 ## [0.20.2] - 2027-01-01
 ### Changed
 - Findings register now captures the **attack surface**, not just vulnerabilities:
