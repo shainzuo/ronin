@@ -44,7 +44,21 @@ ARG UPSTREAM_COMMIT=unknown
 ARG REPO_SHA=unknown
 ARG CLIENT=unknown
 ARG BUILD_DATE=unknown
+ARG VERSION=0.0.0
 LABEL com.ronin.upstream_commit="${UPSTREAM_COMMIT}" \
       com.ronin.repo_sha="${REPO_SHA}" \
       com.ronin.client="${CLIENT}" \
       com.ronin.build_date="${BUILD_DATE}"
+# Override the brand-identifying OCI labels inherited from the CE base so the image
+# no longer advertises PentAGI. com.pentagi.version is left in place: the update
+# server reads the installation's edition from it.
+LABEL org.opencontainers.image.title="Ronin" \
+      org.opencontainers.image.description="Ronin — customised autonomous offensive-security platform" \
+      org.opencontainers.image.vendor="Ronin" \
+      org.opencontainers.image.authors="Ronin" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REPO_SHA}" \
+      org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.source="" \
+      org.opencontainers.image.url="" \
+      org.opencontainers.image.documentation=""

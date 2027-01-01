@@ -55,6 +55,7 @@ docker build \
   --build-arg REPO_SHA="$REPO_SHA" \
   --build-arg CLIENT="$CLIENT" \
   --build-arg BUILD_DATE="$BUILD_DATE" \
+  --build-arg VERSION="${VERSION:-0.0.0}" \
   -t "$IMAGE" \
   "$WORK"
 

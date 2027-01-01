@@ -3,6 +3,20 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.22.1] - 2027-01-01
+### Changed
+- **Image OCI labels de-branded** (core/docker/Dockerfile.overlay, scripts/build.sh).
+  The overlay inherited the CE base image's `org.opencontainers.image.*` labels, which
+  still advertised PentAGI (`title=pentagi`, `authors=PentAGI Development Team`,
+  `source`/`url` → the upstream GitHub, `version=2.3.0-ce`). The final stage now
+  overrides them to Ronin: `title`/`vendor`/`authors=Ronin`, a Ronin description,
+  `version`/`revision`/`created` from the build (new `VERSION` build-arg passed by
+  `build.sh`), and empty `source`/`url`/`documentation` (no Ronin URL to point at).
+  **`com.pentagi.version` is deliberately left in place** — the update server reads the
+  installation's edition from it (`check-version-label.sh`). Build-system only; no
+  patch, backend, schema or migration (goose == pin 20260723). Verified: image rebuilt
+  and `docker inspect` shows no PentAGI in any label; redeployed `ronin:internal`.
+
 ## [0.22.0] - 2027-01-01
 ### Changed
 - **Full frontend rebrand to Ronin, with a new "Crimson Edge" visual identity**
