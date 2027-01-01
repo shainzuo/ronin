@@ -3,6 +3,26 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.20.2] - 2027-01-01
+### Changed
+- Findings register now captures the **attack surface**, not just vulnerabilities:
+  the pentester and primary-agent prompts are told that after any host, domain or
+  subdomain enumeration step they must record every newly discovered in-scope host
+  before moving on — each in-scope apex/host/IP/URL as a `target`, and each
+  subdomain/port/service/technology as `attack_surface` — one `record_finding`
+  call per host, keyed by its `target` string so repeats are not recorded twice
+  (core/patches/0030-findings-host-capture.patch). **Why:** the register already
+  supported `target`/`attack_surface` categories and the prompts already named
+  "subdomain", but when a recon command dumps many hosts at once the model tended
+  to summarise them in prose instead of emitting a `record_finding` per host, so
+  the Findings tab showed vulnerabilities but not the discovered hosts the operator
+  needs as the engagement's host inventory. Prompt-only (two `.tmpl` files); no
+  logic, schema, or migration change (goose stays == pin 20260723). Capture is
+  best-effort by construction — a prompt rule raises coverage but does not
+  guarantee every host; deterministic extraction from recon tool output is a
+  possible follow-up if the prompt proves leaky. Verified: patch applies clean;
+  built + deployed `ronin:internal`; both rule strings present in the live binary.
+
 ## [0.20.1] - 2026-12-31
 ### Changed
 - Guided Pentest wizard: the capabilities step now carries a one-line hint that
