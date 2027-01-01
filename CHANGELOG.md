@@ -3,6 +3,31 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.21.2] - 2027-01-01
+### Added
+- **Subagents rail — recent-handoff strip, header counts, a11y, and an idle
+  label** (core/patches/0034-subagents-rail-recent-counts-a11y.patch, extends
+  0033). Four frontend-only refinements completing the rail enhancement set:
+  - **Recent-handoff strip:** a compact `Recent` row of the last 5 delegations'
+    executor icons (each a button that filters the log to that agent) — the flow's
+    recent rhythm at a glance, beside the per-task "last agent" rows from 0033.
+  - **Header counts:** alongside `done/total tasks`, the header now shows
+    `done/total subtasks` across the active task(s) and a total `N handoffs`
+    count — all derived from `tasks`/`agentLogs` already in hand.
+  - **Accessibility + polish:** the collapse toggle carries `aria-expanded` and an
+    `aria-label`; the elapsed clock is an `aria-live="polite"` region; truncated
+    task/subtask titles get a `title` tooltip so the full text is readable; and the
+    collapsed/expanded state now **persists** across remounts via `localStorage`
+    (`ronin.subagents-rail.collapsed`, guarded for sandboxed/private mode).
+  - **Idle-but-running label:** when the flow is `running` but no task is actually
+    `running` (all `waiting`), the header shows an italic `waiting to schedule` so
+    the waiting fallback is not misread as active work.
+  - Frontend only (1 file), same data sources — **no new query, no backend, no
+    schema, no migration** (goose stays == pin 20260723). Verified: `tsc -b` +
+    eslint (`--max-warnings 0`) + prettier clean; built + deployed `ronin:internal`;
+    the `waiting to schedule` / `handoffs` / `subtasks` / `Recent` markers are
+    present in the served flow bundle.
+
 ## [0.21.1] - 2027-01-01
 ### Added
 - **Subagents rail — per-task last agent, and the failure pill is now clickable**

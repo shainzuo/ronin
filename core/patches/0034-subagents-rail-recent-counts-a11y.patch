@@ -1,0 +1,169 @@
+diff --git a/frontend/src/features/flows/agents/flow-agents-rail.tsx b/frontend/src/features/flows/agents/flow-agents-rail.tsx
+index b7860af..cecf460 100644
+--- a/frontend/src/features/flows/agents/flow-agents-rail.tsx
++++ b/frontend/src/features/flows/agents/flow-agents-rail.tsx
+@@ -11,6 +11,8 @@ import FlowAgentIcon from './flow-agent-icon';
+ const TICK_MS = 1000;
+ const MAX_TASKS = 4;
+ const MAX_SUBTASKS = 3;
++const MAX_RECENT = 5;
++const COLLAPSE_KEY = 'ronin.subagents-rail.collapsed';
+ 
+ interface FlowAgentsRailProps {
+     onSelectExecutor?: (executor: string) => void;
+@@ -32,6 +34,14 @@ const runningThenWaiting = <T extends { status: StatusType }>(items: T[]): T[] =
+     return waiting ? [waiting] : [];
+ };
+ 
++const readCollapsed = (): boolean => {
++    try {
++        return localStorage.getItem(COLLAPSE_KEY) === '1';
++    } catch {
++        return false;
++    }
++};
++
+ function FlowAgentsRail({ onSelectExecutor, onSelectFailedTasks, onSelectTask }: FlowAgentsRailProps) {
+     const { flowData, flowStatus } = useFlow();
+ 
+@@ -47,7 +57,7 @@ function FlowAgentsRail({ onSelectExecutor, onSelectFailedTasks, onSelectTask }:
+     const isRunning = flowStatus === StatusType.Running;
+ 
+     const [now, setNow] = useState(() => Date.now());
+-    const [collapsed, setCollapsed] = useState(false);
++    const [collapsed, setCollapsed] = useState(readCollapsed);
+ 
+     useEffect(() => {
+         if (!isRunning) {
+@@ -59,6 +69,14 @@ function FlowAgentsRail({ onSelectExecutor, onSelectFailedTasks, onSelectTask }:
+         return () => clearInterval(interval);
+     }, [isRunning]);
+ 
++    useEffect(() => {
++        try {
++            localStorage.setItem(COLLAPSE_KEY, collapsed ? '1' : '0');
++        } catch {
++            // storage unavailable (private mode / sandboxed) — collapse just won't persist
++        }
++    }, [collapsed]);
++
+     if (tasks.length === 0 && agentLogs.length === 0) {
+         return null;
+     }
+@@ -67,6 +85,15 @@ function FlowAgentsRail({ onSelectExecutor, onSelectFailedTasks, onSelectTask }:
+     const failedTaskIds = tasks.filter((task) => task.status === StatusType.Failed).map((task) => task.id);
+     const shownTasks = activeTasks.slice(0, MAX_TASKS);
+     const hiddenTaskCount = activeTasks.length - shownTasks.length;
++    const recentLogs = agentLogs.slice(-MAX_RECENT);
++
++    const activeSubtasks = activeTasks.flatMap((task) => task.subtasks ?? []);
++    const subtaskDone = activeSubtasks.filter((subtask) => subtask.status === StatusType.Finished).length;
++
++    // The flow is live but the scheduler has nothing running yet — say so rather
++    // than let the waiting fallback read as active work.
++    const idleRunning = isRunning && tasks.length > 0 && !tasks.some((task) => task.status === StatusType.Running);
++
+     const elapsedSeconds =
+         isRunning && lastAgentLog ? Math.max(0, (now - new Date(lastAgentLog.createdAt).getTime()) / 1000) : null;
+ 
+@@ -109,6 +136,8 @@ function FlowAgentsRail({ onSelectExecutor, onSelectFailedTasks, onSelectTask }:
+         <div className="bg-muted/40 mb-3 rounded-lg border p-2 text-xs">
+             <div className="flex w-full items-center gap-2">
+                 <button
++                    aria-expanded={!collapsed}
++                    aria-label="Toggle subagents rail details"
+                     className="flex items-center gap-2 text-left"
+                     onClick={() => setCollapsed((value) => !value)}
+                     type="button"
+@@ -116,9 +145,18 @@ function FlowAgentsRail({ onSelectExecutor, onSelectFailedTasks, onSelectTask }:
+                     {collapsed ? <ChevronRight className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+                     <FlowTaskStatusIcon status={flowStatus} />
+                     <span className="text-foreground font-medium">{flowStatus ? formatName(flowStatus) : 'Flow'}</span>
++                    {idleRunning && <span className="text-muted-foreground/60 italic">waiting to schedule</span>}
+                     <span className="text-muted-foreground/60">
+                         {doneCount}/{tasks.length} tasks
+                     </span>
++                    {activeSubtasks.length > 0 && (
++                        <span className="text-muted-foreground/60">
++                            {subtaskDone}/{activeSubtasks.length} subtasks
++                        </span>
++                    )}
++                    {agentLogs.length > 0 && (
++                        <span className="text-muted-foreground/60">{agentLogs.length} handoffs</span>
++                    )}
+                 </button>
+                 {failedTaskIds.length > 0 && (
+                     <button
+@@ -133,6 +171,7 @@ function FlowAgentsRail({ onSelectExecutor, onSelectFailedTasks, onSelectTask }:
+                 )}
+                 {elapsedSeconds !== null && (
+                     <span
++                        aria-live="polite"
+                         className="text-muted-foreground/60 ml-auto font-mono tabular-nums"
+                         title="Since last agent activity"
+                     >
+@@ -141,7 +180,7 @@ function FlowAgentsRail({ onSelectExecutor, onSelectFailedTasks, onSelectTask }:
+                 )}
+             </div>
+ 
+-            {!collapsed && (shownTasks.length > 0 || lastAgentLog) && (
++            {!collapsed && (shownTasks.length > 0 || recentLogs.length > 0) && (
+                 <div className="mt-2 flex flex-col gap-1.5 pl-1.5">
+                     {shownTasks.map((task) => {
+                         const taskAgent = agentForTask(task);
+@@ -160,7 +199,12 @@ function FlowAgentsRail({ onSelectExecutor, onSelectFailedTasks, onSelectTask }:
+                                         className="size-3.5"
+                                         status={task.status}
+                                     />
+-                                    <span className="text-foreground/90 truncate">{task.title}</span>
++                                    <span
++                                        className="text-foreground/90 truncate"
++                                        title={task.title}
++                                    >
++                                        {task.title}
++                                    </span>
+                                 </button>
+                                 {runningThenWaiting(task.subtasks ?? [])
+                                     .slice(0, MAX_SUBTASKS)
+@@ -173,7 +217,12 @@ function FlowAgentsRail({ onSelectExecutor, onSelectFailedTasks, onSelectTask }:
+                                                 className="size-3.5"
+                                                 status={subtask.status}
+                                             />
+-                                            <span className="text-muted-foreground truncate">{subtask.title}</span>
++                                            <span
++                                                className="text-muted-foreground truncate"
++                                                title={subtask.title}
++                                            >
++                                                {subtask.title}
++                                            </span>
+                                         </div>
+                                     ))}
+                                 {taskAgent && <div className="pl-4">{renderDelegation(taskAgent)}</div>}
+@@ -183,7 +232,26 @@ function FlowAgentsRail({ onSelectExecutor, onSelectFailedTasks, onSelectTask }:
+                     {hiddenTaskCount > 0 && (
+                         <span className="text-muted-foreground/60 pl-5">+{hiddenTaskCount} more</span>
+                     )}
+-                    {shownTasks.length === 0 && lastAgentLog && renderDelegation(lastAgentLog)}
++                    {recentLogs.length > 0 && (
++                        <div className="flex items-center gap-1 pt-0.5">
++                            <span className="text-muted-foreground/60 mr-0.5">Recent</span>
++                            {recentLogs.map((log) => (
++                                <button
++                                    className="hover:opacity-70"
++                                    key={log.id}
++                                    onClick={() => onSelectExecutor?.(log.executor)}
++                                    title={formatName(log.executor)}
++                                    type="button"
++                                >
++                                    <FlowAgentIcon
++                                        className="text-muted-foreground"
++                                        tooltip={formatName(log.executor)}
++                                        type={log.executor}
++                                    />
++                                </button>
++                            ))}
++                        </div>
++                    )}
+                 </div>
+             )}
+         </div>
