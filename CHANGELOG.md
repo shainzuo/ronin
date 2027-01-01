@@ -3,6 +3,21 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.22.5] - 2027-01-02
+### Changed
+- **New Ronin logo — a kabuto / mempō samurai mask** (`core/patches/0037-ronin-kabuto-logo`),
+  replacing the geometric "R" mark shipped with the v0.22.0 rebrand. Inspired by a
+  user-supplied reference: flaring horns (kuwagata), a diamond forehead crest flanked by
+  prongs, and a double-chevron mempō "fang" mouth — symmetric and angular, drawn as a
+  stroke mark in `currentColor` so it inherits the Crimson Edge vermilion (palette
+  unchanged from v0.22.0). `logo.tsx` carries the mark; the full favicon / PWA set
+  (`favicon.svg`, `favicon.ico` at 16/32/48, `favicon-96x96.png`, `apple-touch-icon.png`,
+  `web-app-manifest-{192,512}.png`) was regenerated to match; `site.webmanifest` unchanged.
+  Frontend-only; no backend, schema or migration (goose stays at pin `20260723`). Verified:
+  `tsc -b` clean, `vite build` OK, the full patch stack `0001`–`0037` applies cleanly, and
+  the mark renders correctly on the dark login panel. Renumbered from a working `0036` to
+  `0037` to sit above the `0036-test-gate-findings-mcp-drift` patch that shipped in v0.22.3.
+
 ## [0.22.4] - 2027-01-02
 ### Changed
 - **Deploy no longer prints the compose orphan-container warning** (scripts/deploy.sh).
