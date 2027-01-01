@@ -62,7 +62,11 @@ PGPW="$(docker inspect pgvector --format '{{range .Config.Env}}{{println .}}{{en
   fi
 } >> "$REND"
 
-( cd "$COMPOSE_DIR" && docker compose --env-file "$REND" up -d --force-recreate --no-deps pentagi )
+# COMPOSE_IGNORE_ORPHANS: this deploy loads only the base docker-compose.yml, so any
+# service from an overlay file (docker-compose-mcp.yml, observability, ...) looks like an
+# orphan to compose. Silence the warning without deleting those containers -- NOT
+# --remove-orphans, which would tear them down on every deploy.
+( cd "$COMPOSE_DIR" && COMPOSE_IGNORE_ORPHANS=true docker compose --env-file "$REND" up -d --force-recreate --no-deps pentagi )
 
 echo ">> waiting for health..."; sleep 8
 docker ps --filter name=^/pentagi$ --format '   {{.Names}} | {{.Image}} | {{.Status}}'

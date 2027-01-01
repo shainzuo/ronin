@@ -3,6 +3,18 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.22.4] - 2027-01-02
+### Changed
+- **Deploy no longer prints the compose orphan-container warning** (scripts/deploy.sh).
+  `deploy.sh` loads only the base `docker-compose.yml`, so any service from an overlay
+  compose file (`docker-compose-mcp.yml`, observability, ...) that is running looks like
+  an orphan to compose and triggers a `Found orphan containers` warning on every deploy.
+  Prefixed the `docker compose up` with `COMPOSE_IGNORE_ORPHANS=true` to silence it.
+  Deliberately **not** `--remove-orphans`, which would tear those overlay services down on
+  every deploy — the suppression is non-destructive and leaves MCP/observability containers
+  running. Build-system script only (deploy.sh is not in the image); no overlay patch,
+  backend, schema or migration; no rebuild needed.
+
 ## [0.22.3] - 2027-01-01
 ### Fixed
 - **Frontend test/gate drift from Ronin feature patches reconciled** (patch
