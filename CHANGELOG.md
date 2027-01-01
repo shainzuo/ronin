@@ -3,6 +3,33 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.22.3] - 2027-01-01
+### Fixed
+- **Frontend test/gate drift from Ronin feature patches reconciled** (patch
+  `0036-test-gate-findings-mcp-drift`). Seventeen vitest failures, all pre-existing and
+  unrelated to the v0.22.0 rebrand, traced to two Ronin features whose patches touched
+  production code but left the upstream gates and fixtures stale. Production was already
+  correct in every case; only the tests needed to catch up:
+  - **`findings` collection** (from patch `0023-flow-findings`): added to `listOrder`,
+    `queryKeyArgs` and `APPEND_ONLY_LIST_FIELDS` in production, but its source-of-truth
+    gates and the flow-query mocks did not know about it. Registered `findings` →
+    `GetFlowFindings` (created_at ASC → chronological) in the list-order gate's `servedBy`
+    map, added `findings` to the two `apollo.test.ts` query-key gate expectations, and
+    added `findings: []` to the flow-query payloads in `flow.test.tsx`,
+    `flow-provider.catch-up.test.tsx` and `user-provider.test.tsx` (the missing field made
+    Apollo return a partial cache result).
+  - **`/settings/mcp` route** (from patch `0004-mcp-frontend`): a real app route not yet in
+    the e2e sweep manifest. Added to the `route-manifest` gate's `EXCLUDED` list with a
+    reason, matching the `/settings/account` precedent (needs a cassette + visual baseline
+    before joining the sweep).
+  - **`useSystemSettings` in `flow.tsx`** (from patch `0020-manual-approval-hitl`): once the
+    `findings` fix let `flow.test.tsx` render further, the Flow page hit `useSystemSettings`
+    with no `SystemSettingsProvider` in the render harness. Mocked the provider the same way
+    the test already mocks its siblings (`providers-provider`, `favorites-provider`).
+
+  Frontend test-only; no overlay production code, backend, schema or migration. Full vitest
+  suite green under the pinned Node (24.17.0): 138 files, 2804 passed, 0 failed.
+
 ## [0.22.2] - 2027-01-01
 ### Fixed
 - **Toolbox sandbox image: writable `/work` and retry-friendly Go module fetch**
