@@ -3,6 +3,30 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.21.1] - 2027-01-01
+### Added
+- **Subagents rail — per-task last agent, and the failure pill is now clickable**
+  (core/patches/0033-subagents-rail-per-task-agent.patch, extends 0032). **Why:**
+  after v0.21.0 showed multiple running tasks in parallel, the rail still showed
+  only one global "most recent delegation" at the bottom (you could not tell which
+  agent was working which task), and the `⚠ N failed` count was inert text.
+  - **Per-task last agent:** each shown task now renders its own most-recent
+    delegation (`initiator → executor`) inline beneath it — the latest completed
+    agent log whose `taskId` is the task or whose `subtaskId` belongs to it. The
+    single global delegation row remains only as a fallback when no task is
+    active (e.g. a finished flow), so that view is unchanged.
+  - **Clickable failure pill:** the header pill is now a button that filters the
+    Agents log to the failed tasks (`onSelectFailedTasks` → the parent's existing
+    `form.setValue('filter', { taskIds })`). To allow a nested interactive control
+    the header was split from one big toggle button into a flex row: a toggle
+    button (chevron + status + task count) plus the pill button plus the clock —
+    avoids a button-inside-a-button.
+  - Frontend only (2 files), same data sources — **no new query, no backend, no
+    schema, no migration** (goose stays == pin 20260723). Verified: `tsc -b` +
+    eslint (`--max-warnings 0`) + prettier clean on the changed files; built +
+    deployed `ronin:internal`; the pill's `Filter to failed tasks` marker is
+    present in the served flow bundle.
+
 ## [0.21.0] - 2027-01-01
 ### Added
 - **Subagents rail upgraded — parallel activity, click-through filtering, and a

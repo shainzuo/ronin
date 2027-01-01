@@ -1,0 +1,231 @@
+diff --git a/frontend/src/features/flows/agents/flow-agents-rail.tsx b/frontend/src/features/flows/agents/flow-agents-rail.tsx
+index c0d19bc..b7860af 100644
+--- a/frontend/src/features/flows/agents/flow-agents-rail.tsx
++++ b/frontend/src/features/flows/agents/flow-agents-rail.tsx
+@@ -14,6 +14,7 @@ const MAX_SUBTASKS = 3;
+ 
+ interface FlowAgentsRailProps {
+     onSelectExecutor?: (executor: string) => void;
++    onSelectFailedTasks?: (taskIds: string[]) => void;
+     onSelectTask?: (taskId: string) => void;
+ }
+ 
+@@ -31,7 +32,7 @@ const runningThenWaiting = <T extends { status: StatusType }>(items: T[]): T[] =
+     return waiting ? [waiting] : [];
+ };
+ 
+-function FlowAgentsRail({ onSelectExecutor, onSelectTask }: FlowAgentsRailProps) {
++function FlowAgentsRail({ onSelectExecutor, onSelectFailedTasks, onSelectTask }: FlowAgentsRailProps) {
+     const { flowData, flowStatus } = useFlow();
+ 
+     const tasks = useMemo(() => flowData?.tasks ?? [], [flowData?.tasks]);
+@@ -63,30 +64,72 @@ function FlowAgentsRail({ onSelectExecutor, onSelectTask }: FlowAgentsRailProps)
+     }
+ 
+     const doneCount = tasks.filter((task) => task.status === StatusType.Finished).length;
+-    const failedCount = tasks.filter((task) => task.status === StatusType.Failed).length;
++    const failedTaskIds = tasks.filter((task) => task.status === StatusType.Failed).map((task) => task.id);
+     const shownTasks = activeTasks.slice(0, MAX_TASKS);
+     const hiddenTaskCount = activeTasks.length - shownTasks.length;
+     const elapsedSeconds =
+         isRunning && lastAgentLog ? Math.max(0, (now - new Date(lastAgentLog.createdAt).getTime()) / 1000) : null;
+ 
+-    return (
+-        <div className="bg-muted/40 mb-3 rounded-lg border p-2 text-xs">
++    // Most recent completed delegation that touched this task, directly or
++    // through one of its subtasks.
++    const agentForTask = (task: (typeof tasks)[number]) => {
++        const subtaskIds = new Set((task.subtasks ?? []).map((subtask) => subtask.id));
++
++        return agentLogs.reduce<(typeof agentLogs)[number] | undefined>(
++            (latest, log) =>
++                log.taskId === task.id || (log.subtaskId && subtaskIds.has(log.subtaskId)) ? log : latest,
++            undefined,
++        );
++    };
++
++    const renderDelegation = (log: (typeof agentLogs)[number]) => (
++        <div className="text-muted-foreground flex items-center gap-1">
++            <FlowAgentIcon
++                className="text-muted-foreground"
++                tooltip={formatName(log.initiator)}
++                type={log.initiator}
++            />
++            <span className="text-muted-foreground/50">→</span>
+             <button
+-                className="flex w-full items-center gap-2"
+-                onClick={() => setCollapsed((value) => !value)}
++                className="flex items-center gap-1 hover:underline"
++                onClick={() => onSelectExecutor?.(log.executor)}
+                 type="button"
+             >
+-                {collapsed ? <ChevronRight className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+-                <FlowTaskStatusIcon status={flowStatus} />
+-                <span className="text-foreground font-medium">{flowStatus ? formatName(flowStatus) : 'Flow'}</span>
+-                <span className="text-muted-foreground/60">
+-                    {doneCount}/{tasks.length} tasks
+-                </span>
+-                {failedCount > 0 && (
+-                    <span className="text-destructive flex items-center gap-1 font-medium">
+-                        <AlertTriangle className="size-3.5" />
+-                        {failedCount} failed
++                <FlowAgentIcon
++                    className="text-muted-foreground"
++                    tooltip={formatName(log.executor)}
++                    type={log.executor}
++                />
++                <span className="text-muted-foreground/60 ml-1">{formatName(log.executor)}</span>
++            </button>
++        </div>
++    );
++
++    return (
++        <div className="bg-muted/40 mb-3 rounded-lg border p-2 text-xs">
++            <div className="flex w-full items-center gap-2">
++                <button
++                    className="flex items-center gap-2 text-left"
++                    onClick={() => setCollapsed((value) => !value)}
++                    type="button"
++                >
++                    {collapsed ? <ChevronRight className="size-3.5" /> : <ChevronDown className="size-3.5" />}
++                    <FlowTaskStatusIcon status={flowStatus} />
++                    <span className="text-foreground font-medium">{flowStatus ? formatName(flowStatus) : 'Flow'}</span>
++                    <span className="text-muted-foreground/60">
++                        {doneCount}/{tasks.length} tasks
+                     </span>
++                </button>
++                {failedTaskIds.length > 0 && (
++                    <button
++                        className="text-destructive flex items-center gap-1 font-medium hover:underline"
++                        onClick={() => onSelectFailedTasks?.(failedTaskIds)}
++                        title="Filter to failed tasks"
++                        type="button"
++                    >
++                        <AlertTriangle className="size-3.5" />
++                        {failedTaskIds.length} failed
++                    </button>
+                 )}
+                 {elapsedSeconds !== null && (
+                     <span
+@@ -96,69 +139,51 @@ function FlowAgentsRail({ onSelectExecutor, onSelectTask }: FlowAgentsRailProps)
+                         {formatDuration(elapsedSeconds)}
+                     </span>
+                 )}
+-            </button>
++            </div>
+ 
+             {!collapsed && (shownTasks.length > 0 || lastAgentLog) && (
+                 <div className="mt-2 flex flex-col gap-1.5 pl-1.5">
+-                    {shownTasks.map((task) => (
+-                        <div
+-                            className="flex flex-col gap-1.5"
+-                            key={task.id}
+-                        >
+-                            <button
+-                                className="flex items-center gap-1.5 text-left hover:underline"
+-                                onClick={() => onSelectTask?.(task.id)}
+-                                type="button"
++                    {shownTasks.map((task) => {
++                        const taskAgent = agentForTask(task);
++
++                        return (
++                            <div
++                                className="flex flex-col gap-1.5"
++                                key={task.id}
+                             >
+-                                <FlowTaskStatusIcon
+-                                    className="size-3.5"
+-                                    status={task.status}
+-                                />
+-                                <span className="text-foreground/90 truncate">{task.title}</span>
+-                            </button>
+-                            {runningThenWaiting(task.subtasks ?? [])
+-                                .slice(0, MAX_SUBTASKS)
+-                                .map((subtask) => (
+-                                    <div
+-                                        className="flex items-center gap-1.5 pl-4"
+-                                        key={subtask.id}
+-                                    >
+-                                        <FlowTaskStatusIcon
+-                                            className="size-3.5"
+-                                            status={subtask.status}
+-                                        />
+-                                        <span className="text-muted-foreground truncate">{subtask.title}</span>
+-                                    </div>
+-                                ))}
+-                        </div>
+-                    ))}
++                                <button
++                                    className="flex items-center gap-1.5 text-left hover:underline"
++                                    onClick={() => onSelectTask?.(task.id)}
++                                    type="button"
++                                >
++                                    <FlowTaskStatusIcon
++                                        className="size-3.5"
++                                        status={task.status}
++                                    />
++                                    <span className="text-foreground/90 truncate">{task.title}</span>
++                                </button>
++                                {runningThenWaiting(task.subtasks ?? [])
++                                    .slice(0, MAX_SUBTASKS)
++                                    .map((subtask) => (
++                                        <div
++                                            className="flex items-center gap-1.5 pl-4"
++                                            key={subtask.id}
++                                        >
++                                            <FlowTaskStatusIcon
++                                                className="size-3.5"
++                                                status={subtask.status}
++                                            />
++                                            <span className="text-muted-foreground truncate">{subtask.title}</span>
++                                        </div>
++                                    ))}
++                                {taskAgent && <div className="pl-4">{renderDelegation(taskAgent)}</div>}
++                            </div>
++                        );
++                    })}
+                     {hiddenTaskCount > 0 && (
+                         <span className="text-muted-foreground/60 pl-5">+{hiddenTaskCount} more</span>
+                     )}
+-                    {lastAgentLog && (
+-                        <div className="text-muted-foreground flex items-center gap-1">
+-                            <FlowAgentIcon
+-                                className="text-muted-foreground"
+-                                tooltip={formatName(lastAgentLog.initiator)}
+-                                type={lastAgentLog.initiator}
+-                            />
+-                            <span className="text-muted-foreground/50">→</span>
+-                            <button
+-                                className="flex items-center gap-1 hover:underline"
+-                                onClick={() => onSelectExecutor?.(lastAgentLog.executor)}
+-                                type="button"
+-                            >
+-                                <FlowAgentIcon
+-                                    className="text-muted-foreground"
+-                                    tooltip={formatName(lastAgentLog.executor)}
+-                                    type={lastAgentLog.executor}
+-                                />
+-                                <span className="text-muted-foreground/60 ml-1">
+-                                    {formatName(lastAgentLog.executor)}
+-                                </span>
+-                            </button>
+-                        </div>
+-                    )}
++                    {shownTasks.length === 0 && lastAgentLog && renderDelegation(lastAgentLog)}
+                 </div>
+             )}
+         </div>
+diff --git a/frontend/src/features/flows/agents/flow-agents.tsx b/frontend/src/features/flows/agents/flow-agents.tsx
+index 60e22a2..912f925 100644
+--- a/frontend/src/features/flows/agents/flow-agents.tsx
++++ b/frontend/src/features/flows/agents/flow-agents.tsx
+@@ -142,6 +142,9 @@ function FlowAgents() {
+                     onSelectExecutor={(executor) => {
+                         form.setValue('search', executor);
+                     }}
++                    onSelectFailedTasks={(taskIds) => {
++                        form.setValue('filter', { subtaskIds: [], taskIds });
++                    }}
+                     onSelectTask={(taskId) => {
+                         form.setValue('filter', { subtaskIds: [], taskIds: [taskId] });
+                     }}
