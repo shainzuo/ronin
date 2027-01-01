@@ -3,6 +3,51 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.22.0] - 2027-01-01
+### Changed
+- **Full frontend rebrand to Ronin, with a new "Crimson Edge" visual identity**
+  (core/patches/0035-ronin-branding.patch). **Why:** the UI still shipped upstream's
+  PentAGI name, blue palette and logo; the product is Ronin and the whole front end
+  should say so. One core patch, frontend-only.
+  - **Every user-facing string is now Ronin.** The document-title system
+    (`APP_NAME` in `render-title.tsx`, which drives `"<page> — Ronin"` everywhere),
+    the browser `<title>`, the login wordmark, the sidebar brand, the version panel
+    ("Ronin is up to date", update copy, version row), the flow composer placeholders
+    ("Describe what you would like Ronin to test…"), the automation status messages
+    ("Ronin is working…"), the resources upload hint and the API-tokens empty state.
+  - **Crimson Edge palette.** The blue hue (oklch hue 245) is replaced by Japanese
+    vermilion (hue ~30) across both themes — `--primary`/`--ring`/`--accent`,
+    sidebar, the chart ramp (now a warm vermilion→amber→gold spread), and the editor
+    `--link`/`--editor-accent`. Dark mode moves to a warm near-black canvas with a
+    bone-white foreground; light mode to a warm near-white. `--destructive` is pushed
+    to a cooler alert-red (hue 18) so it stays distinct from the vermilion brand.
+    Text colors keep their lightness/chroma envelope so AA contrast is preserved; the
+    hue-diverse code-syntax tokens are left as tuned upstream.
+  - **New Ronin "R" mark.** `components/icons/logo.tsx` is a clean geometric stroke
+    "R" (inherits `currentColor`, so it themes in the sidebar). A full favicon/PWA
+    set is regenerated from it: `favicon.svg`, `favicon.ico` (16/32/48), `favicon-96x96`,
+    `apple-touch-icon` (180), maskable manifest icons (192/512), and `site.webmanifest`
+    (name → Ronin, `theme_color` vermilion, `background_color` near-black).
+  - **Internal identifiers** renamed for consistency: the frontend package name, the
+    `chunk-reload` localStorage namespace (`ronin:chunk-reload-at`), the apollo-title
+    symbol (`ronin.apolloTitle`), and the releases-URL constant (`RONIN_RELEASES_URL`).
+  - **Deliberately left untouched** because they are infrastructure, not branding, and
+    changing them would break the build/updater/e2e: the updater source URL value
+    (`github.com/vxcontrol/pentagi/releases`), the `/opt/pentagi` deploy paths, the
+    `PENTAGI_*` env var names, the `pentagi-terminal-*`/`pentagi-db`/`pentagi-e2e`
+    docker names, and the `@pentagi.com` e2e fixture accounts.
+  - **External release links removed.** The version panel's "All releases" row and
+    per-version release-notes link (the only remaining links to upstream's GitHub)
+    are gone, along with the now-dead `RONIN_RELEASES_URL`/`releaseNotesUrl`/
+    `ExternalLinkRow` helpers. The in-app update-status badge and the "Maintenance →
+    Update Ronin" installer instruction stay — update detection is backend-driven
+    (`useVersionInfo()`), so it is unaffected. No PentAGI URL remains in the UI.
+  - Tests updated to match: `document-title`, `version-panel`, `main-sidebar` units and
+    six e2e specs. **No backend, schema or migration** — goose stays == pin 20260723.
+    Verified: `tsc -b` clean; targeted vitest green (56/56); full production `vite build`
+    succeeds; the whole patch stack 0001–0035 applies cleanly via `git apply --check`;
+    login confirmed in light and dark from the served bundle.
+
 ## [0.21.2] - 2027-01-01
 ### Added
 - **Subagents rail — recent-handoff strip, header counts, a11y, and an idle
