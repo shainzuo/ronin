@@ -3,6 +3,23 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.22.9] - 2027-01-02
+### Added
+- **CTF client layer + reusable CTF template** (`clients/ctf/`,
+  `clients/_template-ctf/`, `clients/ctf/patches/0001-ctf-template-preset.patch`).
+  New per-client layer for capture-the-flag play: `client.env` (`IMAGE_TAG=ronin:ctf`,
+  `AGENT_SKILLS_ENABLED=true`, CTF feature flags); a clean-room `ctf-methodology`
+  skill pack (`clients/ctf/skills/ctf-methodology/SKILL.md` — rules confirmation,
+  5-phase Recon→Map→Find→Prove→Flag workflow, tool routing by phase, CTF
+  discipline); and a client patch adding a "Capture The Flag (CTF) Challenge"
+  preset to the Templates page (`PRESET_TEMPLATES` in
+  `frontend/src/pages/templates/template.tsx`, presets 11 → 12). The patch is
+  copied into `clients/_template-ctf/patches/` so future CTF clients scaffolded
+  from the template inherit the preset. **Why:** let CTF tasks be started from a
+  ready-made flow template that carries the authorization rule (organizer-authorized
+  targets only). No upstream pin change; no schema change (goose stays at pin
+  `20260723`).
+
 ## [0.22.8] - 2027-01-02
 ### Added
 - **Toolbox lazy tool shims and shared cache** (`core/docker/Dockerfile.toolbox`,

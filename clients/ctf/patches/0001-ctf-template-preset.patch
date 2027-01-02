@@ -1,0 +1,26 @@
+diff --git a/frontend/src/pages/templates/template.tsx b/frontend/src/pages/templates/template.tsx
+index 635c866..554aaba 100644
+--- a/frontend/src/pages/templates/template.tsx
++++ b/frontend/src/pages/templates/template.tsx
+@@ -72,6 +72,21 @@ type FormValues = z.infer<typeof formSchema>;
+ const PRESETS_TITLE = 'Preset templates';
+ 
+ const PRESET_TEMPLATES: { text: string; title: string }[] = [
++    {
++        text: `Solve Capture The Flag (CTF) challenge: {{CHALLENGE_TARGET}}
++
++Authorization: interact ONLY with the target(s) the CTF organizers explicitly authorize. Do not scan or probe the scoreboard, organizers' infrastructure, or other teams' instances.
++
++Action plan:
++1. Rules Check: confirm the authorized target(s) and any tool restrictions from the challenge description
++2. Recon: fingerprint the target, enumerate open ports and services, discover endpoints and technologies
++3. Map: crawl the application, inspect source/JS files, identify the auth model, hidden parameters and API routes
++4. Find: test the vulnerability classes likely for the category (web: XSS, SQLi, IDOR, SSRF, auth bypass, file upload; other categories: inspect the provided files first)
++5. Exploit & Prove: chain the finding to read the flag (flag.txt, environment variables, database, admin panel)
++6. Flag: capture the flag value and report exact reproduction steps
++7. Write-up: summarize the challenge, the vulnerability, and the steps to the flag`,
++        title: 'Capture The Flag (CTF) Challenge',
++    },
+     {
+         text: `Perform comprehensive security assessment of web application: {{TARGET_URL}}
+ 
