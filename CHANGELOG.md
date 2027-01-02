@@ -3,6 +3,35 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.22.7] - 2027-01-02
+### Added
+- **Agent skills — on-disk `SKILL.md` library with on-demand loading**
+  (`core/patches/0039-agent-skills`, plus `scripts/build.sh`,
+  `core/docker/Dockerfile.overlay` and `core/skills/`). When
+  `AGENT_SKILLS_ENABLED=true`, the primary agent and pentester system prompts carry a
+  compact index of the skills found under `SKILLS_DIR` (default `/opt/pentagi/skills`):
+  one `- name: description (use when: <when>)` line per pack. The agent calls the new
+  `load_skill` tool with an exact skill name to pull the full procedure body; the body is
+  screened through the guardrails inbound filter before it is returned. A skill is a
+  `SKILL.md` file with `name` / `description` / `when` front matter (name must match its
+  directory and `^[a-z0-9][a-z0-9-]*$`); a new `pkg/skills` package (`Parse`, `List`,
+  `Index`, `Load`) handles parsing, indexing and safe lookup. The flag defaults off, so
+  when off there is no index, no tool and byte-identical prompts. `scripts/build.sh` stages
+  `core/skills/` then `clients/<client>/skills/` (a client skill replaces the core one of
+  the same name) into the build context and the overlay copies it to
+  `/opt/pentagi/skills`. Ships with a 52-skill core library (web recon, bug-class hunts,
+  OSINT, cloud/identity attack, red-team and reporting guidance), every pack carrying
+  `when:` front matter. **Why:** procedure packs can be authored as plain files, keep the
+  base prompt small, and are pulled in only when the agent recognises a fit. No schema
+  change or migration (goose stays at pin `20260723`). Also folds two pre-existing
+  test-gate drift fixes into the patch: `AGENT_MANUAL_APPROVAL` pass-through in
+  `.env.example` / `docker-compose.yml`, and `RecordFindingToolName` in the prompt-variable
+  validator testdata.
+  - Clean-room reimplementation of the on-demand skill-loading pattern (index in prompt +
+    named load tool); original Go in Ronin's tool/registry/executor conventions. The 52
+    skill packs under `core/skills/` were supplied by the operator and normalized for the
+    parser.
+
 ## [0.22.6] - 2027-01-02
 ### Added
 - **Non-redirecting root `/favicon.ico`** (`core/patches/0038-root-favicon`). Browsers

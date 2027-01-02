@@ -36,6 +36,8 @@ RUN apk add --no-cache nodejs npm
 # from the base image do not linger beside the new ones.
 RUN rm -rf /opt/pentagi/fe
 COPY --from=frontend /app/frontend/dist /opt/pentagi/fe
+# Skill library: core skills overlaid with the client's, staged by scripts/build.sh.
+COPY .ronin-skills /opt/pentagi/skills
 USER pentagi
 ENV NPM_CONFIG_CACHE=/opt/pentagi/data/.npm
 COPY --from=build /pentagi /opt/pentagi/bin/pentagi

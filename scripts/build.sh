@@ -45,6 +45,21 @@ apply_patches() {
 apply_patches "$ROOT/core/patches"
 apply_patches "$ROOT/clients/$CLIENT/patches"
 
+# 2b. Stage the skill library into the build context: core skills first, then the
+# client's skills on top (same skill name replaces the core one whole).
+SKILLS_STAGE="$WORK/.ronin-skills"
+rm -rf "$SKILLS_STAGE"
+mkdir -p "$SKILLS_STAGE"
+for src in "$ROOT/core/skills" "$ROOT/clients/$CLIENT/skills"; do
+  [ -d "$src" ] || continue
+  for d in "$src"/*/; do
+    [ -f "$d/SKILL.md" ] || continue
+    name="$(basename "$d")"
+    rm -rf "$SKILLS_STAGE/$name"
+    cp -R "$d" "$SKILLS_STAGE/$name"
+  done
+done
+
 # 3. Build the overlay image (only the patched binary is compiled)
 DOCKER_HOST="${DOCKER_HOST:-unix:///var/run/docker.sock}" \
 docker build \
