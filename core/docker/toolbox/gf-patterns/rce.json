@@ -1,0 +1,8 @@
+{
+  "flags": "-HnriE",
+  "patterns": [
+    "[?&](cmd|command|exec|execute|run|system|shell|ping|host|domain|ip|addr|address|target|query|process|code|eval|action|method|call|func|function)=",
+    "(;|\\||&&|\\$\\()\\s*(id|whoami|uname|cat|ls|pwd|curl|wget|nc|nslookup|ping)\\b",
+    "\\b(system|exec|shell_exec|passthru|popen|proc_open|eval|assert|pcntl_exec)\\s*\\("
+  ]
+}

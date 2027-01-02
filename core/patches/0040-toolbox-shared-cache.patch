@@ -1,0 +1,121 @@
+diff --git a/backend/pkg/docker/client.go b/backend/pkg/docker/client.go
+index fd2054a..403721c 100644
+--- a/backend/pkg/docker/client.go
++++ b/backend/pkg/docker/client.go
+@@ -31,6 +31,7 @@ import (
+ 
+ const (
+ 	WorkFolderPathInContainer = "/work"
++	ToolCachePathInContainer  = "/opt/ronin/cache"
+ 	PrimaryTerminalNamePrefix = "pentagi-terminal-"
+ 	WorkerVolumeNameSuffix    = "-data"
+ 	BaseContainerPortsNumber  = 28000
+@@ -74,6 +75,13 @@ const (
+ 	containerStopGrace = 2
+ )
+ 
++// The tool cache is shared by every flow container so tools installed on first
++// use inside one sandbox stay available to the rest.
++const (
++	toolCacheVolumeName  = "ronin-toolbox-cache"
++	toolCacheHostDirName = "toolcache"
++)
++
+ type dockerClient struct {
+ 	db                   database.Querier
+ 	logger               *logrus.Logger
+@@ -261,6 +269,13 @@ func (dc *dockerClient) RunContainer(
+ 	if hostDir != "" {
+ 		hostDir = filepath.Join(hostDir, fmt.Sprintf(containerLocalCwdTemplate, flowID))
+ 	}
++	toolCacheDir := ""
++	if dc.hostDir != "" {
++		toolCacheDir = filepath.Join(dc.hostDir, toolCacheHostDirName)
++		if err := os.MkdirAll(toolCacheDir, 0o777); err != nil {
++			return database.Container{}, fmt.Errorf("failed to create tool cache directory: %w", err)
++		}
++	}
+ 	logger := dc.logger.WithContext(ctx).WithFields(logrus.Fields{
+ 		"image":    config.Image,
+ 		"name":     containerName,
+@@ -270,6 +285,11 @@ func (dc *dockerClient) RunContainer(
+ 		"host_dir": hostDir,
+ 	})
+ 	logger.Info("running container")
++	if toolCacheDir != "" {
++		if err := os.Chmod(toolCacheDir, 0o777); err != nil {
++			logger.WithError(err).Warn("failed to set tool cache directory permissions")
++		}
++	}
+ 
+ 	dbContainer, err := dc.db.CreateContainer(ctx, database.CreateContainerParams{
+ 		Type:     containerType,
+@@ -364,6 +384,21 @@ func (dc *dockerClient) RunContainer(
+ 	}
+ 	hostConfig.Binds = append(hostConfig.Binds, fmt.Sprintf("%s:%s", hostDir, WorkFolderPathInContainer))
+ 
++	toolCacheSource := toolCacheDir
++	if toolCacheSource == "" {
++		volumeResult, err := dc.client.VolumeCreate(ctx, client.VolumeCreateOptions{
++			Name:   toolCacheVolumeName,
++			Driver: "local",
++			Labels: dc.labels,
++		})
++		if err != nil {
++			defer updateContainerInfo(database.ContainerStatusFailed, "")
++			return database.Container{}, fmt.Errorf("failed to create tool cache volume: %w", err)
++		}
++		toolCacheSource = volumeResult.Volume.Name
++	}
++	hostConfig.Binds = append(hostConfig.Binds, fmt.Sprintf("%s:%s", toolCacheSource, ToolCachePathInContainer))
++
+ 	dc.applyWorkerDockerAccess(config, hostConfig)
+ 
+ 	// no-new-privileges was evaluated and deliberately not applied: the capability
+diff --git a/backend/pkg/docker/client_test.go b/backend/pkg/docker/client_test.go
+index 5b7d4bb..fb11cd9 100644
+--- a/backend/pkg/docker/client_test.go
++++ b/backend/pkg/docker/client_test.go
+@@ -468,8 +468,9 @@ func TestClient_RunContainer_AppliesSandboxDefaults(t *testing.T) {
+ 	require.Equal(t, "10m", inspect.HostConfig.LogConfig.Config["max-size"])
+ 	require.Equal(t, "5", inspect.HostConfig.LogConfig.Config["max-file"])
+ 
+-	require.Len(t, inspect.HostConfig.Binds, 1)
++	require.Len(t, inspect.HostConfig.Binds, 2)
+ 	require.Contains(t, inspect.HostConfig.Binds[0], ":/work")
++	require.Contains(t, inspect.HostConfig.Binds[1], ":"+ToolCachePathInContainer)
+ 	for _, mountPoint := range inspect.Mounts {
+ 		require.NotEqual(t, "/var/run/docker.sock", mountPoint.Destination)
+ 	}
+@@ -511,6 +512,15 @@ func TestClient_RunContainer_BacksWorkDirWithAVolume(t *testing.T) {
+ 	require.True(t, workMount.RW)
+ 	require.Empty(t, recorder.created.LocalDir.String)
+ 
++	toolCacheMount := mountAt(t, inspect, ToolCachePathInContainer)
++	require.Equal(t, mount.TypeVolume, toolCacheMount.Type)
++	require.Equal(t, toolCacheVolumeName, toolCacheMount.Name)
++	require.True(t, toolCacheMount.RW)
++
++	cacheVolume, err := dc.client.VolumeInspect(t.Context(), toolCacheVolumeName, client.VolumeInspectOptions{})
++	require.NoError(t, err)
++	require.Equal(t, "local", cacheVolume.Volume.Driver)
++
+ 	volume, err := dc.client.VolumeInspect(t.Context(), name+"-data", client.VolumeInspectOptions{})
+ 	require.NoError(t, err)
+ 	require.Equal(t, "local", volume.Volume.Driver)
+@@ -538,6 +548,15 @@ func TestClient_RunContainer_BindsThePerFlowHostDir(t *testing.T) {
+ 	requireMountSource(t, workMount, flowDir)
+ 	require.True(t, workMount.RW)
+ 
++	toolCacheDir := filepath.Join(dc.dataDir, toolCacheHostDirName)
++	toolCacheInfo, err := os.Stat(toolCacheDir)
++	require.NoError(t, err)
++	require.Equal(t, os.FileMode(0o777), toolCacheInfo.Mode().Perm())
++	toolCacheMount := mountAt(t, inspect, ToolCachePathInContainer)
++	require.Equal(t, mount.TypeBind, toolCacheMount.Type)
++	requireMountSource(t, toolCacheMount, toolCacheDir)
++	require.True(t, toolCacheMount.RW)
++
+ 	require.NoError(t, os.WriteFile(filepath.Join(flowDir, "marker.txt"), []byte("payload"), 0o600))
+ 	listing, err := dc.ListContainerDir(t.Context(), inspect.ID, "/work")
+ 	require.NoError(t, err)

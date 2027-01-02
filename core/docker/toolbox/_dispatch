@@ -1,0 +1,300 @@
+#!/bin/sh
+# Ronin toolbox lazy-install shim.
+#
+# Installed as /opt/ronin/shim/<tool> (a symlink to this file). On a call for a
+# tool that is not already on PATH it installs the tool once into the shared
+# tool cache (/opt/ronin/cache, bind-mounted across flow containers) using the
+# recipe in /etc/ronin/tools.tsv, then execs it. If the shared cache is not
+# writable it falls back to $HOME/.ronin-tools.
+set -u
+
+MANIFEST=${RONIN_TOOLS_MANIFEST:-/etc/ronin/tools.tsv}
+CACHE_ROOT=${RONIN_TOOLCACHE:-/opt/ronin/cache}
+SHIM_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+install_mode=0
+if [ "${1:-}" = "--install" ]; then
+  install_mode=1
+  shift
+  if [ $# -lt 1 ]; then
+    echo "usage: toolbox-install <tool>" >&2
+    exit 2
+  fi
+  tool=$1
+else
+  tool=${0##*/}
+  if [ "$tool" = "_dispatch" ]; then
+    echo "ronin toolbox shim: run via a tool name or 'toolbox-install <tool>'" >&2
+    exit 2
+  fi
+fi
+
+row=$(awk -F'|' -v n="$tool" '
+  /^[[:space:]]*#/ { next }
+  NF >= 4 && $1 == n { print; exit }
+' "$MANIFEST")
+if [ -z "$row" ]; then
+  echo "ronin[shim]: no install recipe for '$tool' in $MANIFEST" >&2
+  exit 127
+fi
+
+IFS='|' read -r _ kind bin spec extra pyver pydeps <<EOF
+$row
+EOF
+[ -n "${bin:-}" ] || bin=$tool
+
+# The shared cache is a host bind mount; fall back to a per-user directory if
+# it is absent or read-only (e.g. the image was run without the mount).
+ROOT=
+if mkdir -p "$CACHE_ROOT/bin" 2>/dev/null \
+   && ( : > "$CACHE_ROOT/.ronin-write-test.$$" ) 2>/dev/null; then
+  rm -f "$CACHE_ROOT/.ronin-write-test.$$"
+  ROOT=$CACHE_ROOT
+else
+  for candidate in "${HOME:-/tmp}/.ronin-tools" "/tmp/ronin-tools-$(id -u)"; do
+    if mkdir -p "$candidate/bin" 2>/dev/null \
+       && ( : > "$candidate/.ronin-write-test.$$" ) 2>/dev/null; then
+      rm -f "$candidate/.ronin-write-test.$$"
+      ROOT=$candidate
+      break
+    fi
+  done
+fi
+if [ -z "$ROOT" ]; then
+  echo "ronin[shim]: no writable tool cache (tried $CACHE_ROOT and \$HOME)" >&2
+  exit 1
+fi
+BIN=$ROOT/bin
+
+# Fast path: already installed in the cache.
+if [ "$install_mode" = 0 ] && [ -x "$BIN/$bin" ]; then
+  exec "$BIN/$bin" "$@"
+fi
+
+# Prefer a command the image or an apt package already provides over installing
+# a second copy from the shim's own PATH slot.
+if [ "$install_mode" = 0 ]; then
+  old_ifs=$IFS
+  IFS=:
+  for d in $PATH; do
+    [ -n "$d" ] || continue
+    [ "$d" = "$SHIM_DIR" ] && continue
+    [ "$d" = "$BIN" ] && continue
+    if [ -x "$d/$tool" ] && [ ! -d "$d/$tool" ]; then
+      IFS=$old_ifs
+      exec "$d/$tool" "$@"
+    fi
+  done
+  IFS=$old_ifs
+fi
+
+if [ "$install_mode" = 0 ]; then
+  printf '[ronin] installing %s on first use (cache: %s) ...\n' "$tool" "$ROOT" >&2
+else
+  if [ -x "$BIN/$bin" ]; then
+    printf '[ronin] %s is already installed at %s\n' "$tool" "$BIN/$bin"
+    exit 0
+  fi
+  printf '[ronin] installing %s into %s ...\n' "$tool" "$ROOT" >&2
+fi
+
+# Serialize concurrent first-use installs of the same tool. flock releases on
+# process exit, including a piped consumer closing early (SIGPIPE).
+LOCK_DIR=$ROOT/.locks
+mkdir -p "$LOCK_DIR" 2>/dev/null || true
+exec 9>"$LOCK_DIR/$tool.lock"
+flock 9
+
+# Another process may have finished installing while we waited on the lock.
+if [ "$install_mode" = 0 ] && [ -x "$BIN/$bin" ]; then
+  exec 9>&-
+  exec "$BIN/$bin" "$@"
+fi
+
+TMP=$ROOT/tmp/$$.$tool
+mkdir -p "$TMP"
+cleanup() {
+  rm -rf "$TMP"
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p "$BIN" "$ROOT/src" "$ROOT/lib" "$ROOT/dl" "$ROOT/tmp"
+export ROOT BIN TMP
+export PATH="/usr/local/go/bin:$PATH"
+
+ARCH=$(dpkg --print-architecture 2>/dev/null || printf 'amd64')
+export ARCH
+case "$ARCH" in
+  amd64) KARCH=x86_64 ;;
+  arm64) KARCH=aarch64 ;;
+  *) KARCH=$ARCH ;;
+esac
+export KARCH
+BIN_NAME=$bin
+export BIN_NAME
+
+export UV_TOOL_DIR="$ROOT/uv/tools"
+export UV_TOOL_BIN_DIR="$BIN"
+export UV_CACHE_DIR="$ROOT/uv/cache"
+export UV_PYTHON_INSTALL_DIR="$ROOT/uv/python"
+export UV_NO_MODIFY_PATH=1
+export npm_config_cache="$ROOT/npm-cache"
+export GOBIN="$BIN"
+export GOPATH="$ROOT/go"
+export GOMODCACHE="$ROOT/go/pkg/mod"
+export GOCACHE="$ROOT/go/cache"
+
+install_tool() {
+  case "$kind" in
+    go)
+      go install "$spec"
+      ;;
+    uv)
+      uv tool install --python "${pyver:-3.12}" "$spec"
+      ;;
+    uvgit)
+      uv tool install --python "${pyver:-3.12}" --from "git+$spec" "$extra"
+      ;;
+    npm)
+      npm install --prefix "$ROOT/npm" --no-audit --no-fund --loglevel=error "$spec" || return 1
+      if [ -e "$ROOT/npm/node_modules/.bin/$bin" ]; then
+        rm -f "$BIN/$bin"
+        ln -s "../npm/node_modules/.bin/$bin" "$BIN/$bin"
+      else
+        echo "ronin[shim]: '$bin' not found in npm package '$spec'" >&2
+        return 1
+      fi
+      ;;
+    npmgit)
+      dir="$ROOT/src/$tool"
+      if [ ! -d "$dir/.git" ]; then
+        rm -rf "$dir"
+        git clone --depth 1 "$spec" "$dir" || return 1
+      fi
+      ( cd "$dir" && npm install --no-audit --no-fund --loglevel=error ) || return 1
+      cat > "$BIN/$bin" <<WRAP
+#!/bin/sh
+ROOT=\$(CDPATH= cd -- "\$(dirname -- "\$0")/.." && pwd)
+exec node "\$ROOT/src/$tool/$extra" "\$@"
+WRAP
+      chmod 755 "$BIN/$bin"
+      ;;
+    gitpy)
+      dir="$ROOT/src/$tool"
+      if [ ! -d "$dir/.git" ]; then
+        rm -rf "$dir"
+        git clone --depth 1 "$spec" "$dir" || return 1
+      fi
+      venv="$dir/.venv"
+      if [ ! -x "$venv/bin/python" ]; then
+        uv venv --python "${pyver:-3.12}" "$venv" || return 1
+      fi
+      if [ -f "$dir/requirements.txt" ]; then
+        uv pip install --python "$venv/bin/python" -r "$dir/requirements.txt" || return 1
+      fi
+      if [ -n "${pydeps:-}" ]; then
+        uv pip install --python "$venv/bin/python" $pydeps || return 1
+      fi
+      cat > "$BIN/$bin" <<WRAP
+#!/bin/sh
+ROOT=\$(CDPATH= cd -- "\$(dirname -- "\$0")/.." && pwd)
+exec "\$ROOT/src/$tool/.venv/bin/python" "\$ROOT/src/$tool/$extra" "\$@"
+WRAP
+      chmod 755 "$BIN/$bin"
+      ;;
+    gitgo)
+      dir="$ROOT/src/$tool"
+      if [ ! -d "$dir/.git" ]; then
+        rm -rf "$dir"
+        git clone --depth 1 "$spec" "$dir" || return 1
+      fi
+      ( cd "$dir" && go build -o "$BIN/$bin" ${extra:-.} ) || return 1
+      ;;
+    gitmake)
+      dir="$ROOT/src/$tool"
+      if [ ! -d "$dir/.git" ]; then
+        rm -rf "$dir"
+        git clone --depth 1 "$spec" "$dir" || return 1
+      fi
+      ( cd "$dir" && make ) || return 1
+      found=$(find "$dir" -maxdepth 2 -type f -name "$bin" | head -n 1)
+      if [ -z "$found" ]; then
+        echo "ronin[shim]: built binary '$bin' not found in $dir" >&2
+        return 1
+      fi
+      cp "$found" "$BIN/$bin" && chmod 755 "$BIN/$bin"
+      ;;
+    release)
+      if [ "$ARCH" = "arm64" ]; then
+        url=$(printf '%s\n' "$spec" | cut -d' ' -f2)
+      else
+        url=$(printf '%s\n' "$spec" | cut -d' ' -f1)
+      fi
+      if [ -z "$url" ]; then
+        echo "ronin[shim]: no release URL for $ARCH" >&2
+        return 1
+      fi
+      file="$ROOT/dl/$(basename "$url")"
+      if [ ! -f "$file" ]; then
+        curl -fsSL -o "$file.part" "$url" || { rm -f "$file.part"; return 1; }
+        mv "$file.part" "$file"
+      fi
+      mkdir -p "$TMP/extract"
+      case "$url" in
+        *.zip) unzip -q -o "$file" -d "$TMP/extract" || return 1 ;;
+        *.tar.gz|*.tgz) tar -xzf "$file" -C "$TMP/extract" || return 1 ;;
+        *.tar.xz) tar -xJf "$file" -C "$TMP/extract" || return 1 ;;
+        *) cp "$file" "$TMP/extract/$bin" ;;
+      esac
+      found=$(find "$TMP/extract" -type f -name "$bin" | head -n 1)
+      if [ -z "$found" ]; then
+        echo "ronin[shim]: '$bin' not found in $url" >&2
+        return 1
+      fi
+      cp "$found" "$BIN/$bin" && chmod 755 "$BIN/$bin"
+      ;;
+    jar)
+      mkdir -p "$ROOT/lib"
+      file="$ROOT/lib/$extra"
+      if [ ! -f "$file" ]; then
+        curl -fsSL -o "$file.part" "$spec" || { rm -f "$file.part"; return 1; }
+        mv "$file.part" "$file"
+      fi
+      cat > "$BIN/$bin" <<WRAP
+#!/bin/sh
+ROOT=\$(CDPATH= cd -- "\$(dirname -- "\$0")/.." && pwd)
+exec java -jar "\$ROOT/lib/$extra" "\$@"
+WRAP
+      chmod 755 "$BIN/$bin"
+      ;;
+    shell)
+      sh -c "$spec"
+      ;;
+    alias)
+      "$SHIM_DIR/_dispatch" --install "$spec" || return 1
+      ;;
+    *)
+      echo "ronin[shim]: unknown recipe kind '$kind' for $tool" >&2
+      return 1
+      ;;
+  esac
+}
+
+if install_tool >&2; then
+  if [ ! -x "$BIN/$bin" ]; then
+    echo "ronin[shim]: install of '$tool' finished but $BIN/$bin is missing" >&2
+    exit 1
+  fi
+  printf '[ronin] installed %s -> %s\n' "$tool" "$BIN/$bin" >&2
+  if [ "$install_mode" = 1 ]; then
+    exit 0
+  fi
+  rm -rf "$TMP"
+  trap - EXIT INT TERM
+  exec 9>&-
+  exec "$BIN/$bin" "$@"
+else
+  rc=$?
+  printf '[ronin] failed to install %s (exit %s)\n' "$tool" "$rc" >&2
+  exit "$rc"
+fi

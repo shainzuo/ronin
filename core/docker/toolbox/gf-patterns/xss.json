@@ -1,0 +1,13 @@
+{
+  "flags": "-HnriE",
+  "patterns": [
+    "[?&](q|s|search|query|keyword|term|name|title|redirect|url|next|return|callback|lang|msg|error|input|text|value)=",
+    "on(error|load|click|mouseover|focus|blur|submit|change)=",
+    "<script[^>]*>",
+    "document\\.(cookie|domain|write|location)",
+    "window\\.location\\s*=",
+    "eval\\s*\\(",
+    "innerHTML\\s*=",
+    "javascript:"
+  ]
+}

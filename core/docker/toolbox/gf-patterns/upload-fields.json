@@ -1,0 +1,9 @@
+{
+  "flags": "-HnriE",
+  "patterns": [
+    "(multipart/form-data|application/octet-stream)",
+    "(upload|file|attachment|image|avatar|document|media|photo|resume|cv)[^\"'\\s]*",
+    "\\b(filename|filetype|content-type|content-disposition)\\b",
+    "\\.(php|phtml|php5|php7|jsp|jspx|asp|aspx|ashx|exe|dll|svg|htaccess)\\b"
+  ]
+}

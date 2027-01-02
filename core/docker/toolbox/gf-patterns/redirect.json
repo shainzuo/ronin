@@ -1,0 +1,8 @@
+{
+  "flags": "-HnriE",
+  "patterns": [
+    "[?&](redirect|redirect_uri|redirect_url|redirectUrl|url|next|target|dest|destination|return|returnTo|return_url|callback|continue|goto|out|link|to|r|u)=",
+    "https?://(www\\.)?(google|facebook|twitter|github|example|evil)\\.com",
+    "(//[^/\\s\"']+\\.[a-z]{2,})"
+  ]
+}

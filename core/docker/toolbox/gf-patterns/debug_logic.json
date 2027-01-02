@@ -1,0 +1,8 @@
+{
+  "flags": "-HnriE",
+  "patterns": [
+    "\\b(debug|test|dev|development|staging|qa|admin|internal|private|console|trace)\\b",
+    "\\b(TODO|FIXME|HACK|XXX|DEBUG|password|passwd|secret|token|apikey|api_key)\\b",
+    "\\b(access|auth|login|logout|register|signup|reset|forgot|verify|otp|mfa|2fa|session|impersonate|sudo|root)\\b"
+  ]
+}

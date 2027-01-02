@@ -1,0 +1,8 @@
+{
+  "flags": "-HnriE",
+  "patterns": [
+    "[?&/](id|uid|user_id|userId|account|account_id|profile|order|order_id|invoice|doc|document|file|key|uuid|guid|object|item|record|tenant|org|workspace)=",
+    "/(api|v[0-9]+)/(users?|accounts?|orders?|files?|documents?|profiles?|tenants?)/[^/\\s\"']+",
+    "\\b(uuid|guid)=[0-9a-fA-F-]{8,}"
+  ]
+}

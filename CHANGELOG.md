@@ -3,6 +3,39 @@
 All notable changes to this build project. Each entry records upstream pin
 moves and patch/client changes so any shipped image is traceable.
 
+## [0.22.8] - 2027-01-02
+### Added
+- **Toolbox lazy tool shims and shared cache** (`core/docker/Dockerfile.toolbox`,
+  `core/docker/toolbox/`, `core/patches/0040-toolbox-shared-cache.patch`). The 52
+  shipped skills reference tools that were absent from the toolbox; rather than
+  only reporting `command not found` at runtime, the toolbox now ships a PATH shim
+  (`/opt/ronin/shim/<tool>` → `_dispatch`) driven by `/etc/ronin/tools.tsv` (107
+  tools). On first invocation a shim locks with `flock`, installs the tool into the
+  shared cache using a root-free recipe (`go`, `uv`, `uvgit`, `npm`, `npmgit`,
+  `gitpy`, `gitgo`, `gitmake`, `release`, `jar`, `shell`, `alias`), then execs it;
+  later invocations hit the cache directly. Installs are arch-aware inside the
+  Linux container (amd64/arm64) and OS-agnostic from the host's perspective, with
+  fallback roots if `/opt/ronin/cache` is unwritable. `toolbox-install` exposes the
+  same manifest from the shell; 12 clean-room `gf` pattern files are seeded into
+  `~/.gf` and compatibility symlinks for `LinkFinder`, `SecretFinder` and
+  `GitDorker` are created under `~/tools`. Baked additions: `masscan`, `cewl`,
+  `libimage-exiftool-perl`, `pandoc`, `adb`, `jadx`, `apktool`, `rustscan`,
+  `nodejs`, `npm` and `libssl-dev` via apt, the static `uv`/`uvx` binary, and
+  Python libraries `google-play-scraper`, `pefile`, `pyjarm`, `termcolor`, `tqdm`.
+  The toolbox PATH now puts `/opt/ronin/shim`, `/opt/ronin/cache/bin`,
+  `/usr/local/go/bin` and `/usr/local/bin` ahead of `/opt/venv/bin` so Go `httpx`
+  no longer resolves to the Python `httpx`. Patch `0040-toolbox-shared-cache`
+  mounts a shared cache in every terminal container: `<per-flow host dir>/toolcache`
+  (mode 0777) when a host directory is used, otherwise the shared named volume
+  `ronin-toolbox-cache`, labelled with the build's Docker labels and mounted at
+  `/opt/ronin/cache`; the image creates that path owned by `pentester`, so a fresh
+  named volume inherits the right ownership. `client_test.go` covers both bind
+  paths. **Why:** skill steps should work on first use without a heavyweight image
+  rebuild or host-specific package installation, and installed tools should persist
+  across terminal containers and restarts. No schema change or migration (goose
+  stays at pin `20260723`). Not included: Burp extensions, Windows/.NET-only tools,
+  paid/SaaS/GUI-only products, heavy toolchains and unverifiable tool names.
+
 ## [0.22.7] - 2027-01-02
 ### Added
 - **Agent skills — on-disk `SKILL.md` library with on-demand loading**

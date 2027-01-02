@@ -1,0 +1,9 @@
+{
+  "flags": "-HnriE",
+  "patterns": [
+    "[?&](file|filename|filepath|path|page|template|view|load|include|inc|dir|folder|root|doc|document|img|image|download|attachment|read|src|resource|url)=",
+    "\\.\\./|\\.\\.\\\\",
+    "(/etc/passwd|/etc/shadow|/proc/self/environ|win\\.ini|boot\\.ini|php://|file://|data://|expect://)",
+    "%2e%2e|%252e|%c0%ae|%uff0e"
+  ]
+}

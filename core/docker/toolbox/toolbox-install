@@ -1,0 +1,24 @@
+#!/bin/sh
+# Pre-install one or more lazy toolbox tools into the shared cache.
+# Usage: toolbox-install --list
+#        toolbox-install <tool>...
+set -u
+
+DISPATCH=${RONIN_SHIM_DIR:-/opt/ronin/shim}/_dispatch
+MANIFEST=${RONIN_TOOLS_MANIFEST:-/etc/ronin/tools.tsv}
+
+if [ $# -lt 1 ]; then
+  echo "usage: toolbox-install <tool>...   (use --list to see available tools)" >&2
+  exit 2
+fi
+
+if [ "$1" = "--list" ]; then
+  awk -F'|' '!/^[[:space:]]*#/ && NF >= 4 && $1 != "" { print $1 }' "$MANIFEST" | sort
+  exit 0
+fi
+
+rc=0
+for tool in "$@"; do
+  "$DISPATCH" --install "$tool" || rc=$?
+done
+exit "$rc"

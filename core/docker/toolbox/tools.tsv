@@ -1,0 +1,139 @@
+# Ronin toolbox lazy-install manifest.
+# Columns: name|kind|bin|spec|extra|pyver|pydeps
+#   go      spec = Go package@version          bin = binary name
+#   uv      spec = PyPI requirement            bin = console script name
+#   uvgit   spec = git repo URL, extra = package name for uv tool install
+#   npm     spec = npm requirement             bin = binary in node_modules/.bin
+#   npmgit  spec = git repo URL, extra = entry JS file (run with node)
+#   gitpy   spec = git repo URL, extra = python entry script, pyver = Python minor
+#   gitgo   spec = git repo URL, extra = go build target
+#   gitmake spec = git repo URL                bin = built binary name
+#   release spec = "amd64_url arm64_url"       bin = binary name inside archive/URL
+#   jar     spec = jar URL, extra = jar file name stored under lib/
+#   shell   spec = POSIX sh snippet run with ROOT/BIN/ARCH exported
+#   alias   spec = canonical tool name in this manifest
+name|kind|bin|spec|extra|pyver|pydeps
+
+# --- Go tools (installed with the container Go toolchain) -----------------
+assetfinder|go|assetfinder|github.com/tomnomnom/assetfinder@latest|||
+puredns|go|puredns|github.com/d3mondev/puredns/v2@latest|||
+gowitness|go|gowitness|github.com/sensepost/gowitness@latest|||
+gospider|go|gospider|github.com/jaeles-project/gospider@latest|||
+subjs|go|subjs|github.com/lc/subjs@latest|||
+gau|go|gau|github.com/lc/gau/v2/cmd/gau@latest|||
+waybackurls|go|waybackurls|github.com/tomnomnom/waybackurls@latest|||
+anew|go|anew|github.com/tomnomnom/anew@latest|||
+gf|go|gf|github.com/tomnomnom/gf@latest|||
+hakrawler|go|hakrawler|github.com/hakluke/hakrawler@latest|||
+pdtm|go|pdtm|github.com/projectdiscovery/pdtm/cmd/pdtm@latest|||
+certgraph|go|certgraph|github.com/lanrat/certgraph@latest|||
+cero|go|cero|github.com/glebarez/cero@latest|||
+subzy|go|subzy|github.com/PentestPad/subzy@latest|||
+jsluice|go|jsluice|github.com/BishopFox/jsluice/cmd/jsluice@latest|||
+kxss|go|kxss|github.com/Emoe/kxss@latest|||
+subjack|go|subjack|github.com/haccer/subjack@latest|||
+nomore403|go|nomore403|github.com/devploit/nomore403@latest|||
+osv-scanner|go|osv-scanner|github.com/google/osv-scanner/v2/cmd/osv-scanner@latest|||
+actionlint|go|actionlint|github.com/rhysd/actionlint/cmd/actionlint@latest|||
+sisakulint|go|sisakulint|github.com/gh-intel/sisakulint/cmd/sisakulint@latest|||
+confused|go|confused|github.com/visma-prodsec/confused@latest|||
+kubectl-trace|go|kubectl-trace|github.com/iovisor/kubectl-trace/cmd/kubectl-trace@latest|||
+
+# --- Release binaries ------------------------------------------------------
+aquatone|release|aquatone|https://github.com/michenriksen/aquatone/releases/download/v1.7.0/aquatone_linux_amd64_1.7.0.zip https://github.com/michenriksen/aquatone/releases/download/v1.7.0/aquatone_linux_arm64_1.7.0.zip|||
+kiterunner|release|kr|https://github.com/assetnote/kiterunner/releases/download/v1.0.2/kiterunner_1.0.2_linux_amd64.tar.gz https://github.com/assetnote/kiterunner/releases/download/v1.0.2/kiterunner_1.0.2_linux_arm64.tar.gz|||
+kr|alias|kr|kiterunner|||
+cloudfox|release|cloudfox|https://github.com/BishopFox/cloudfox/releases/download/v2.0.5/cloudfox-linux-amd64.zip https://github.com/BishopFox/cloudfox/releases/download/v2.0.5/cloudfox-linux-arm64.zip|||
+azurehound|release|azurehound|https://github.com/SpecterOps/AzureHound/releases/download/v3.1.6/AzureHound_v3.1.6_linux_amd64.zip https://github.com/SpecterOps/AzureHound/releases/download/v3.1.6/AzureHound_v3.1.6_linux_arm64.zip|||
+AzureHound|alias|azurehound|azurehound|||
+peirates|release|peirates|https://github.com/inguardians/peirates/releases/download/v1.1.35/peirates-linux-amd64.tar.xz https://github.com/inguardians/peirates/releases/download/v1.1.35/peirates-linux-arm64.tar.xz|||
+phoneinfoga|release|phoneinfoga|https://github.com/sundowndev/phoneinfoga/releases/download/v2.11.0/phoneinfoga_Linux_x86_64.tar.gz https://github.com/sundowndev/phoneinfoga/releases/download/v2.11.0/phoneinfoga_Linux_arm64.tar.gz|||
+forge|release|forge|https://github.com/foundry-rs/foundry/releases/download/v1.11.0/foundry_v1.11.0_linux_amd64.tar.gz https://github.com/foundry-rs/foundry/releases/download/v1.11.0/foundry_v1.11.0_linux_arm64.tar.gz|||
+cast|release|cast|https://github.com/foundry-rs/foundry/releases/download/v1.11.0/foundry_v1.11.0_linux_amd64.tar.gz https://github.com/foundry-rs/foundry/releases/download/v1.11.0/foundry_v1.11.0_linux_arm64.tar.gz|||
+anvil|release|anvil|https://github.com/foundry-rs/foundry/releases/download/v1.11.0/foundry_v1.11.0_linux_amd64.tar.gz https://github.com/foundry-rs/foundry/releases/download/v1.11.0/foundry_v1.11.0_linux_arm64.tar.gz|||
+echidna|release|echidna|https://github.com/crytic/echidna/releases/download/v2.4.0/echidna-2.4.0-x86_64-linux.tar.gz https://github.com/crytic/echidna/releases/download/v2.4.0/echidna-2.4.0-aarch64-linux.tar.gz|||
+ysoserial|jar|ysoserial|https://github.com/frohoff/ysoserial/releases/download/v0.0.6/ysoserial-all.jar|ysoserial-all.jar||
+kubectl|shell|kubectl|curl -fsSL "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/$ARCH/kubectl" -o "$BIN/kubectl" && chmod 755 "$BIN/kubectl"|||
+
+# --- Python CLI tools (uv, isolated Python 3.12) ---------------------------
+aws|uv|aws|awscli|||
+pyjarm|uv|pyjarm|pyjarm|||
+sslyze|uv|sslyze|sslyze|||
+s3scanner|uv|s3scanner|s3scanner|||
+clairvoyance|uv|clairvoyance|clairvoyance|||
+msftrecon|uv|msftrecon|msftrecon|||
+o365spray|uv|o365spray|o365spray|||
+frida|uv|frida|frida-tools|||
+objection|uv|objection|objection|||
+androguard|uv|androguard|androguard|||
+apkleaks|uv|apkleaks|apkleaks|||
+trufflehog3|uv|trufflehog3|trufflehog3|||
+waymore|uv|waymore|waymore|||
+uro|uv|uro|uro|||
+kube-hunter|uv|kube-hunter|kube-hunter|||
+prowler|uv|prowler|prowler|||
+scout|uv|scout|scoutsuite|||
+scoutsuite|alias|scout|scout|||
+ScoutSuite|alias|scout|scout|||
+pacu|uv|pacu|pacu|||
+pmapper|uv|pmapper|principalmapper|||
+roadrecon|uv|roadrecon|roadrecon|||
+sherlock|uv|sherlock|sherlock-project|||
+maigret|uv|maigret|maigret|||
+holehe|uv|holehe|holehe|||
+snscrape|uv|snscrape|snscrape|||
+packj|uv|packj|packj|||
+gcpwn|uv|gcpwn|gcpwn|||
+slither|uv|slither|slither-analyzer|||
+capa|uv|capa|flare-capa|||
+floss|uv|floss|flare-floss|||
+archivebox|uv|archivebox|archivebox|||
+myth|uv|myth|mythril|||
+az|uv|az|azure-cli|||
+
+# --- Python tools installed from git (uv tool) -----------------------------
+paramspider|uvgit|paramspider|https://github.com/devanshbatham/ParamSpider|paramspider||
+ghauri|uvgit|ghauri|https://github.com/r0oth3x49/ghauri|ghauri||
+cloud_enum|uvgit|cloud_enum|https://github.com/initstring/cloud_enum|cloud_enum||
+cloudenum|alias|cloud_enum|cloud_enum|||
+crosslinked|uvgit|crosslinked|https://github.com/m8sec/CrossLinked|crosslinked||
+CrossLinked|alias|crosslinked|crosslinked|||
+
+# --- Python script repos (clone + per-repo venv) ---------------------------
+LinkFinder|gitpy|linkfinder|https://github.com/GerbenJavado/LinkFinder|linkfinder.py||
+linkfinder|alias|linkfinder|LinkFinder|||
+SecretFinder|gitpy|secretfinder|https://github.com/m4ll0k/SecretFinder|SecretFinder.py||
+secretfinder|alias|secretfinder|SecretFinder|||
+GitDorker|gitpy|gitdorker|https://github.com/obheda12/GitDorker|GitDorker.py||
+gitdorker|alias|gitdorker|GitDorker|||
+o365enum|gitpy|o365enum|https://github.com/gremwell/o365enum|o365enum.py||requests
+CredMaster|gitpy|credmaster|https://github.com/knavesec/CredMaster|credmaster.py||
+credmaster|alias|credmaster|CredMaster|||
+enumerate-iam|gitpy|enumerate-iam|https://github.com/andresriancho/enumerate-iam|enumerate-iam.py||
+gcpbucketbrute|gitpy|gcpbucketbrute|https://github.com/RhinoSecurityLabs/GCPBucketBrute|gcpbucketbrute.py||
+dnsReaper|gitpy|dnsreaper|https://github.com/punk-security/dnsReaper|main.py|3.11|
+dnsreaper|alias|dnsreaper|dnsReaper|||
+apidetector|gitpy|apidetector|https://github.com/brinhosa/apidetector|apidetector.py||
+XSSwagger|gitpy|xsswagger|https://github.com/vavkamil/XSSwagger|xsswagger.py||requests
+xsswagger|alias|xsswagger|XSSwagger|||
+h2csmuggler|gitpy|h2csmuggler|https://github.com/BishopFox/h2csmuggler|h2csmuggler.py||h2
+smuggler|gitpy|smuggler|https://github.com/defparam/smuggler|smuggler.py||requests
+graphql-cop|gitpy|graphql-cop|https://github.com/dolevf/graphql-cop|graphql-cop.py||requests termcolor
+graphqlcop|alias|graphql-cop|graphql-cop|||
+whatwaf|gitpy|whatwaf|https://github.com/Ekultek/WhatWaf|whatwaf||
+
+# --- Go built from source repos --------------------------------------------
+byp4xx|gitgo|byp4xx|https://github.com/lobuhi/byp4xx|byp4xx.go||
+
+# --- C built from source ---------------------------------------------------
+jwt-cracker|gitmake|jwtcrack|https://github.com/brendan-rius/c-jwt-cracker|||
+
+# --- npm tools -------------------------------------------------------------
+wscat|npm|wscat|wscat|||
+browsertrix-crawler|npm|browsertrix-crawler|browsertrix-crawler|||
+cloudsploit|npmgit|cloudsploit|https://github.com/aquasecurity/cloudsploit|index.js||
+
+# --- cloud CLIs and other release installers -------------------------------
+gcloud|shell|gcloud|CLOUDSDK_CORE_DISABLE_PROMPTS=1 bash -c 'curl -fsSL https://sdk.cloud.google.com -o "$TMP/install-gcloud.sh" && bash "$TMP/install-gcloud.sh" --disable-prompts --install-dir="$ROOT/gcloud"' && printf '#!/bin/sh\nexec "%s/gcloud/google-cloud-sdk/bin/gcloud" "$@"\n' "$ROOT" > "$BIN/gcloud" && chmod 755 "$BIN/gcloud" && printf '#!/bin/sh\nexec "%s/gcloud/google-cloud-sdk/bin/gsutil" "$@"\n' "$ROOT" > "$BIN/gsutil" && chmod 755 "$BIN/gsutil"|||
+gsutil|alias|gsutil|gcloud|||
+gh|shell|gh|tag=$(curl -sI -D "$TMP/gh-headers" -o /dev/null https://github.com/cli/cli/releases/latest; awk 'tolower($1)=="location:"{gsub("\r","",$2); loc=$2} END{sub(".*/tag/","",loc); print loc}' "$TMP/gh-headers"); ver=${tag#v}; [ -n "$ver" ] && curl -fsSL -o "$TMP/gh.tar.gz" "https://github.com/cli/cli/releases/download/${tag}/gh_${ver}_linux_${ARCH}.tar.gz" && tar -xzf "$TMP/gh.tar.gz" -C "$TMP" && cp "$TMP/gh_${ver}_linux_${ARCH}/bin/gh" "$BIN/gh" && chmod 755 "$BIN/gh"|||

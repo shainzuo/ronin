@@ -1,0 +1,9 @@
+{
+  "flags": "-HnriE",
+  "patterns": [
+    "[?&](id|pid|cat|categ|category|product|item|page|search|q|query|sort|order|orderby|filter|where|select|from|report|view|table|column|list)=",
+    "(select|union|insert|update|delete|drop|where|order by|group by|having|sleep|benchmark|waitfor)\\b",
+    "'\\s*(or|and)\\s+'?[0-9]",
+    "(\\b(or|and)\\b|\\|\\||&&)\\s+[0-9a-zA-Z'\"()]+\\s*=\\s*[0-9a-zA-Z'\"()]+"
+  ]
+}

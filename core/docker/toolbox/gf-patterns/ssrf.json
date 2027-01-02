@@ -1,0 +1,9 @@
+{
+  "flags": "-HnriE",
+  "patterns": [
+    "(url|uri|dest|destination|redirect|next|target|callback|return|returnTo|goto|link|site|host|proxy|fetch|load|file|path|image|src|http)=",
+    "https?://[^/\\s\"']+",
+    "\\b(127\\.0\\.0\\.1|localhost|0\\.0\\.0\\.0|169\\.254\\.169\\.254|metadata\\.google\\.internal)\\b",
+    "webhook|callback_url|notify_url|avatar_url|feed_url|import_url"
+  ]
+}
